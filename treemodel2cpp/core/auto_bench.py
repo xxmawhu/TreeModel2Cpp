@@ -305,8 +305,8 @@ def benchmark_candidates(
                 # pre-existing generator/float_type combinations (e.g. SoA
                 # emits AVX2 float intrinsics when float_type=double).
                 logger.warning(
-                    "Auto benchmark candidate '{}' failed to compile for "
-                    "float_type={} and was excluded: {}",
+                    "Auto benchmark candidate '{}' did not compile for "
+                    "float_type={} and was excluded; compiler said: {}",
                     method,
                     float_type,
                     proc.stderr.strip().splitlines()[-1]
