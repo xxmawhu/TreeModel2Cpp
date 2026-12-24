@@ -170,3 +170,5 @@ treemodel2cpp.gen_header(
 **验收日期**: 2026-04-05
 **验收人**: DEV + QA
 **状态**: ✅ PASS
+
+> 2026-12-24 本机复测差异见 [MACHINE_TEST_REPORT.md](MACHINE_TEST_REPORT.md)。

@@ -201,6 +201,8 @@ g++ -std=c++17 -O3 -march=native -fopenmp -o main main.cpp
 
 ## 性能测试
 
+历史基准结果与当前机器复测差异见 [docs/MACHINE_TEST_REPORT.md](docs/MACHINE_TEST_REPORT.md)。
+
 测试配置: N_FEATURES=100, N_SAMPLES=100, N_RUNS=3, N_ITER=5000, baseline-corrected
 
 ### SoA 性能矩阵 (ns/tree)
