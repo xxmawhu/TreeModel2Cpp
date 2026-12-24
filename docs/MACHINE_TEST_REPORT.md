@@ -77,6 +77,13 @@ pytest -q tests/ -rs
 
 相对速度结论：旧文档中「100 树 depth=6 时 branch_free 快于 soa」在本机构造的同类合成模型上不成立，soa 快 2.37x；其余场景胜负方向一致，但 `oblivious_simd` 与 `oblivious_hybrid` 在 CatBoost depth=5 上多次运行可互有胜负且差距在 0%–7%，`auto` 应保留构建期基准选择，不能依赖单点历史排名。
 
+速度差异原因：
+
+- `branch_free` 生成深嵌套三元表达式。本机复测的 100 树 depth=6 模型生成头文件 280 KB、编译后 `.text` 169 KB；`soa` 生成头文件 204 KB、`.text` 64 KB。随机样本下嵌套条件产生约 50% 分支预测失败，代码体积也超出 L1 指令缓存与微操作缓存，depth=6 的两倍节点量进一步放大该成本。
+- `soa` 只保留一个固定深度的 AVX2 8 树并行循环，代码体积小，深度优先连续数组与 gather 的访问模式稳定，树数增加时主要增加循环次数，不受分支预测状态影响。
+- 历史基准脚本未随仓库保留，旧文档未记录样本分布、树结构生成方式和计时循环。旧数据可能使用更规律的阈值/特征排列或更小代码量，使 `branch_free` 分支可预测，因此 depth=6 结论在本机随机阈值合成树上不能复现。
+- `oblivious_simd` 与 `oblivious_hybrid` 使用同一套 SIMD LUT 逻辑，差距来自分组/遍历分支和编译布局，0%–7% 波动属于测量噪声与代码布局差异，不构成稳定的方法优劣。
+
 ## 可测试范围与结论
 
 1. 本机可测试全部要求 AVX2/SSE4.2/FMA 的代码路径，包括 `oblivious_simd`、`oblivious_hybrid` 的 SIMD 分组、`soa` 以及 AVX2 gather 探针。
