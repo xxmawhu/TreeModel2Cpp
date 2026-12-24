@@ -25,7 +25,7 @@
 
 ## 目录与运行约定
 
-- 运行时目录只允许位于项目根：`issues/`、`plan/`、`log/`、`end_task/`、`tmp-issues/`、`.var/`、`notion-docs/`、`data/`。
+- 运行时目录只允许位于项目根：`issues/`、`plan/`、`log/`、`end_task/`、`tmp-issues/`、`.var/`、`notion-docs/`、`data/`、`memory/`；公开仓库不得包含 memory 目录内容。
 - 源码包：`treemodel2cpp/`（实现）。命令行入口：`model2so.py`。
 - 测试：`pytest tests/`；pytest 临时目录固定为 `tests/.tmp-pytest/`。
 - 日志：loguru 输出 `./log/` 一级目录，按小时轮换，文件名含 `YYYYMMDDTHH`。

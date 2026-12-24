@@ -1,8 +1,7 @@
 # Runtime state (never tracked)
 issues/
 plan/
-memory/*
-!memory/.gitkeep
+memory/
 data/
 end_task/
 tmp-issues/
