@@ -5,6 +5,7 @@ Unified methodology (see docs/OPTIMIZATION_HISTORY_AND_LIMITS.md):
 - sklearn breast_cancer train/test split (test_size=100, random_state=42)
 - CatBoost 500 depth=6, XGBoost 500 max_depth=6, LightGBM 31/63/127
 - g++ -std=c++17 -O3 -march=native -mavx2 -fno-omit-frame-pointer
+  (override with --flags, e.g. to compare AVX-512 and AVX2 targets on the same host)
 - taskset single CPU, clock_gettime per sample, 200 warmup passes,
   3 independent runs x 2000 passes x 100 samples, median p50/p99/max
 - report ns/tree, max_abs_err, .rodata bytes, objdump instruction counts
@@ -16,10 +17,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import socket
 import subprocess
 import sys
 from pathlib import Path
+import re
 from typing import Any
 
 import numpy as np
@@ -176,11 +179,15 @@ def _objdump_counts(so_path: Path) -> dict[str, int]:
         capture_output=True,
         text=True,
     ).stdout
+    lines = out.splitlines()
     return {
-        "vgather_count": sum(1 for ln in out.splitlines() if "vgather" in ln),
-        "vblendvps_count": sum(1 for ln in out.splitlines() if "vblendvps" in ln),
-        "vblendps_count": sum(1 for ln in out.splitlines() if "vblendps" in ln),
-        "vmovss_count": sum(1 for ln in out.splitlines() if "vmovss" in ln),
+        "vgather_count": sum(1 for ln in lines if "vgather" in ln),
+        "vblendvps_count": sum(1 for ln in lines if "vblendvps" in ln),
+        "vblendps_count": sum(1 for ln in lines if "vblendps" in ln),
+        "vmovss_count": sum(1 for ln in lines if "vmovss" in ln),
+        "avx512_zmm_or_mask_count": sum(
+            1 for ln in lines if "zmm" in ln or re.search(r"%k[0-7]\b", ln)
+        ),
     }
 
 
@@ -302,7 +309,7 @@ int main(int argc, char** argv) {{
     return exe
 
 
-def _read_env(cpu: int) -> dict[str, object]:
+def _read_env(cpu: int, flags: list[str]) -> dict[str, object]:
     gxx = subprocess.run(
         ["g++", "--version"], check=True, capture_output=True, text=True
     ).stdout.splitlines()[0]
@@ -336,7 +343,7 @@ def _read_env(cpu: int) -> dict[str, object]:
         "hostname": socket.gethostname(),
         "cpu_fields": cpu_fields,
         "gxx": gxx,
-        "flags": FLAGS,
+        "flags": flags,
         "taskset_cpu": cpu,
         "cpu_siblings": siblings,
         "smt_active": read_text("/sys/devices/system/cpu/smt/active"),
@@ -393,6 +400,7 @@ def _benchmark_method(
     samples: np.ndarray,
     n_trees: int,
     cpu: int,
+    flags: list[str],
     *,
     accum_double: bool = False,
 ) -> dict[str, object]:
@@ -415,7 +423,7 @@ def _benchmark_method(
             "g++",
             "-shared",
             "-fPIC",
-            *FLAGS,
+            *flags,
             "wrapper.cpp",
             "-o",
             so_path.name,
@@ -483,6 +491,11 @@ def main() -> int:
         default=0,
         help="CPU core used with taskset -c (default: 0)",
     )
+    parser.add_argument(
+        "--flags",
+        default=" ".join(FLAGS),
+        help="g++ flags for method shared libraries (default: unified benchmark flags)",
+    )
     args = parser.parse_args()
     _setup_logger()
 
@@ -492,7 +505,11 @@ def main() -> int:
         logger.error("unknown models: {}", unknown)
         return 2
 
-    env = _read_env(args.cpu)
+    flags = shlex.split(args.flags)
+    if not flags:
+        logger.error("--flags must not be empty")
+        return 2
+    env = _read_env(args.cpu, flags)
     logger.info("Benchmark environment: {}", json.dumps(env, ensure_ascii=False))
     models = build_models(names)
     results: dict[str, Any] = {"env": env, "models": {}}
@@ -515,7 +532,7 @@ def main() -> int:
                 continue
             try:
                 rec = _benchmark_method(
-                    model_dir, method, model, exe, samples, n_trees, args.cpu
+                    model_dir, method, model, exe, samples, n_trees, args.cpu, flags
                 )
             except Exception as exc:  # noqa: BLE001 - report generator/compiler failure
                 method_results[method] = {"unavailable": str(exc)}
