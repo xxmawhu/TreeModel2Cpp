@@ -127,6 +127,7 @@ partial4 误差 1.943e-06 未接近 8.444e-08，p50 也未达到 ≤3.15 的判�
 - 远程无 g++ 与 Python 科学栈，产物在本地 Ubuntu 24.04（g++ 13.3.0、glibc 2.39）编译后上传；`taskset -c 0`、预热 200 轮、2000 轮×100 样本、3 次独立重复取中位数，口径与阶段 1~5 一致。
 - 探测程序实际执行 zmm 16 通道 FMA、AVX2 FMA 对照与 AVX-512 gather：`AVX512_PROBE avx512_fma_max_err=0 avx2_fma_max_err=0 gather_max_err=0 zmm0=1`，确认 AVX-512 指令可运行。
 - 编译目标对照：ICE 目标 `-O3 -std=c++17 -march=icelake-server -mavx512f -mavx512bw -mavx512vl -mavx512dq -fno-omit-frame-pointer`；AVX2 对照 `-march=haswell -mavx2`。
+- root 权限与目标机原生编译：目标机 `ubuntu` 可用 `sudo -n` 切 root。root 安装 `g++ 15.2.0`（apt），在目标机用 `-O3 -std=c++17 -march=native -fno-omit-frame-pointer` 原生编译 22 个变体、2 个 harness 与 probe，22/22 成功；原生 probe objdump 有 11 行 zmm/掩码指令并输出误差 0。root 可写 `/sys/devices/system/cpu/smt/control`：关闭后 `smt/active=0`、`nproc=1`，测试后恢复 `active=1`、`nproc=2`。root 可将 `perf_event_paranoid` 改为 `-1`，但 Nitro 实例 `/sys/bus/event_source/devices` 只有 `breakpoint/kprobe/msr/power/software/tracepoint/uprobe`，无 CPU PMU，`perf stat -e cycles,instructions,cache-misses` 仍报 `No supported events found`（硬件计数器不可用）。
 
 | 模型 | 方法 | ICE 编译 p50/p99/max | AVX2 编译 p50 | 本机 Zen3 p50 | .rodata (B) | max_abs_err | n_gt_1e4 |
 |------|------|----------------------|---------------|----------------|-------------|-------------|----------|
@@ -160,6 +161,26 @@ partial4 误差 1.943e-06 未接近 8.444e-08，p50 也未达到 ≤3.15 的判�
 3. 同机器编译目标对照：ICE 编译并非全面更快。`oblivious_simd` 2.140 vs AVX2 编译 1.928（ICE 慢约 11.0%）；`e1_blend` 1.808 vs 1.986、`e1_blend_regroup` 1.284 vs 1.400、`xgb oblivious_hybrid` 1.038 vs 1.696、`xgb oblivious_simd` 6.112 vs 7.324（ICE 更快）。发布与选型不能仅凭 `-march=native` 假定更快，必须在目标机 benchmark 验证。
 4. 目标机单核数值与 Zen3 高负载基线不可直接排名：差异方向不一致（如 CatBoost `oblivious_simd` ICE 2.140 vs 本机 3.146、`branch_free` 6.524 vs 8.536 更快，而 `e1_blend` 1.808 vs 1.622、`soa_dedup` 3.182 vs 2.524 更慢；XGBoost `oblivious_hybrid` 1.038 vs 1.282）。差异混合了 CPU 型号/频率、SMT 单核环境、本机负载与编译器目标，因此只能作目标机口径记录。
 
+目标机原生编译（g++ 15.2.0，`-march=native`）与 SMT 开关对照（p50/p99/max，ns/tree；每配置 3 次独立重复中位数）：
+
+| 模型 | 方法 | 原生 SMT 开 | 原生 SMT 关 | 交叉 ICE SMT 关 |
+|------|------|-------------|-------------|-----------------|
+| CatBoost | cb_base_branch_free | 6.220/12.616/698.6 | 6.204/12.790/696.7 | 6.508/14.000/184.3 |
+| CatBoost | cb_base_oblivious_simd | 2.140/2.170/46.5 | 2.142/2.176/133.3 | 2.140/2.176/132.6 |
+| CatBoost | cb_e1_blend | 1.774/1.802/50.0 | 1.820/1.850/122.3 | 1.808/1.842/119.3 |
+| CatBoost | cb_e1_blend_regroup | 1.252/1.302/51.3 | 1.294/1.340/133.9 | 1.284/1.332/121.2 |
+| CatBoost | cb_e3_oblivious_simd_blend | 1.772/1.800/107.2 | 1.822/1.854/159.0 | 1.808/1.852/114.8 |
+| CatBoost | cb_e3_soa_dedup | 3.190/3.236/128.5 | 3.168/3.228/112.6 | 3.174/3.216/126.9 |
+| CatBoost | cb_oblivious_simd_dacc | 1.976/2.000/169.8 | 1.978/2.000/204.5 | 1.982/2.010/150.2 |
+| XGBoost | xgb_e4_oblivious_hybrid | 1.044/1.064/84.2 | 1.044/1.066/210.4 | 1.040/1.056/117.5 |
+| XGBoost | xgb_e4_oblivious_simd | 5.614/6.088/143.8 | 5.618/6.084/202.0 | 6.108/6.332/249.0 |
+| XGBoost | xgb_e4_soa | 5.482/5.808/105.5 | 5.478/5.812/151.2 | 5.396/5.738/168.7 |
+| XGBoost | xgb_e4_soa_dedup | 6.814/7.546/120.1 | 6.808/7.290/204.7 | 6.878/7.342/320.8 |
+
+5. 目标机原生产物 22/22 编译运行通过：SMT 开、关各 66 次运行（22 变体 ×3 次），全部 `n_gt_1e4=0`、`corr=1`，`max_abs_err` 与交叉编译产物一致（float32 9.54e-07~1.14e-05，double 8.44e-08）；原生 `.rodata` 与交叉 ICE 产物差 ≤136 B（相对 <0.11%），数据表规模一致。
+6. 目标机 SMT 开/关对照：p50/p99 变化很小（如 `oblivious_simd` 2.140/2.170 vs 2.142/2.176、`branch_free` 6.220/12.616 vs 6.204/12.790），最大延迟受中断抖动（原生 SMT 开时多数方法 max 40~170 ns/tree，关闭后 112~300 ns/tree；`branch_free` 两者约 697~699）。AWS 空闲单核上未复现本机 Zen3 高负载的 SMT 兄弟核尾延迟放大；E5 的兄弟核归因只适用于本机高负载口径，目标机真正关闭 SMT 的验证已完成。
+7. 目标机原生 GCC 15.2.0 与交叉 GCC 13.3.0 ICE 对照：多数方法差异 <1%（`oblivious_simd` 2.140 vs 2.140、`e1_blend` 1.774 vs 1.808、`soa_dedup` 3.190 vs 3.174）；差异较大的是 `branch_free` 6.220 vs 6.508（约 -4.4%）、`xgb oblivious_simd` 5.614 vs 6.112（约 -8.1%）、`xgb oblivious_scalar` 10.142 vs 10.660（约 -4.9%）。交叉编译/原生编译的选择同样需目标机实测，不能假定某个 g++ 版本更快。
+
 复现命令（在项目根目录执行；本机需有 g++ 13+，目标机需支持 AVX-512）：
 
 ```bash
@@ -169,6 +190,13 @@ g++ -shared -fPIC -O3 -std=c++17 -march=icelake-server -mavx512f -mavx512bw -mav
     wrapper.cpp -o lib.so
 scp cb_harness lib.so ubuntu@<host>:~/treemodel2cpp_aws_test/
 ssh ubuntu@<host> "cd ~/treemodel2cpp_aws_test && taskset -c 0 ./cb_harness lib.so 500"
+
+# 目标机原生编译与 root 环境验证（AWS 已验证：g++ 15.2.0；SMT 可关/开；Nitro 无硬件 PMU）
+ssh ubuntu@<host> "sudo -n bash -c 'apt-get update && apt-get install -y --no-install-recommends g++'"
+g++ -O3 -std=c++17 -march=native -fno-omit-frame-pointer predict.cpp -shared -fPIC -o lib_native.so
+sudo -n bash -c 'echo off > /sys/devices/system/cpu/smt/control && cat /sys/devices/system/cpu/smt/active'
+sudo -n bash -c 'echo on > /sys/devices/system/cpu/smt/control && cat /sys/devices/system/cpu/smt/active'
+sudo -n bash -c 'echo -1 > /proc/sys/kernel/perf_event_paranoid; perf stat -e cycles,instructions,cache-misses true'
 ```
 
 说明：上述 harness 与模型头文件来自阶段 1~5 的统一基准产物（`.var/comment_watchdog/`，运行时不入库）；其他机器需先用同一模型种子重新生成对应 header 与 harness，再按同样编译/计时口径运行。
@@ -182,7 +210,7 @@ ssh ubuntu@<host> "cd ~/treemodel2cpp_aws_test && taskset -c 0 ./cb_harness lib.
 ## 局限性与已知边界
 
 1. **硬件与并发干扰**：上述绝对延迟只在所列 CPU/绑核/兄弟核负载下成立。SMT 兄弟核繁忙会让 max 尾延迟放大一个数量级；性能对比必须固定 CPU、记录 governor 与兄弟核 busy fraction。
-2. **权限限制**：当前环境 `perf_event_paranoid=4`，无法采集硬件缓存计数器，只有计时、工作集字节与 objdump 证据，不能声称 L1/L2 miss 结论；无法写 `scaling_governor`、`smt/control`，阶段 4 的 (c) performance 调频与真正关闭 SMT 为 BLOCKED，解锁判据分别是"获得 root/运维写入权限或调频权限"与"运维关闭 SMT"。
+2. **权限与硬件性能计数器限制**：本机 Zen3 `perf_event_paranoid=4` 且 `scaling_governor`、`smt/control` 不可写；AWS 目标机 root 可将 `perf_event_paranoid` 设为 `-1` 并实际开关 SMT（SMT 开/关 p50/p99 无显著差异，见阶段 6），但 Nitro 实例不暴露 CPU PMU 设备，`perf stat` 硬件事件仍报 `No supported events`，因此仍不能声称 L1/L2 miss/分支计数器结论。本地 performance 调频 (c) 与本地关闭 SMT (b) 仍缺权限，目标机无 cpufreq 目录。
 3. **AVX-512**：本机 Zen3 无 AVX-512；AWS Xeon Platinum 8375C（Ice Lake）已实测 AVX-512 指令可执行并完成现有 AVX2 产物的目标机验证（阶段 6），但现有生成器未实现显式 16 通道 AVX-512 路径；16 通道生成与收益验证仍待实现后在同一目标硬件复测。
 4. **方法适用边界**：
    - `soa` / `soa_dedup` / `soa_dedup_blend` 仅 float32 + AVX2，且 `depth<=12`；LightGBM 非对称深树（depth 15）不满足 SoA 与去重条件。
@@ -218,6 +246,6 @@ python3 tools/benchmark_variants.py --flags "-std=c++17 -O3 -march=haswell -mavx
 | 项目 | 阻塞原因 | 解锁判据 | 解锁后动作 |
 |------|----------|----------|------------|
 | AVX-512 16 通道批量方案 | 硬件已就绪（AWS Intel Xeon 8375C/Ice Lake 已验证 AVX-512 可执行）；现有生成器只实现 AVX2 8 通道，未生成 zmm 主循环 | 实现显式 16 通道 AVX-512 生成器，并在支持 AVX-512 的机器（AWS 8375C 或 Ice Lake/Genoa 实例）编译运行 | 在目标硬件复测误差/延迟/rodata，并与 AVX2 8 通道同机对比后决定是否纳入 auto 候选 |
-| perf 硬件计数器 | `perf_event_paranoid=4` | 放宽参数或授予计数器权限 | 采集 cache miss/branch 计数并与工作集推断交叉验证 |
+| perf 硬件计数器 | 本机 `perf_event_paranoid=4`；AWS root 已设 `-1` 但 Nitro 无 CPU PMU 设备，`perf stat -e cycles,instructions,cache-misses` 报 `No supported events` | 使用 bare-metal 或暴露硬件 PMU 的实例/权限 | 采集 cache miss/branch 计数并与工作集推断交叉验证 |
 | 阶段 4 (c) performance 调频 | `scaling_governor` 不可写（schedutil） | root/运维写入或授权 | 重跑 E5 四环境确认 governor 影响 |
-| 阶段 4 (b) 关闭 SMT | `smt/control` 不可写 | root/运维关闭 SMT | 在物理核独占用条件下重测并对齐 busy fraction 口径 |
+| 阶段 4 (b) 本机关闭 SMT | 本机 `smt/control` 不可写（AWS root 已解锁并完成 SMT 开/关对照，无显著 p50/p99 差异） | 本机由运维/root 关闭 SMT | 如需本机口径对齐，在本机重测 busy fraction |
