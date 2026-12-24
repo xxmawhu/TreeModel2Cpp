@@ -28,6 +28,25 @@ xgb_requires_v2 = pytest.mark.skipif(
 )
 
 
+def _expected_base_score(model) -> float:
+    config = json.loads(model.save_config())
+    raw_value = config["learner"]["learner_model_param"]["base_score"]
+    value = json.loads(raw_value) if isinstance(raw_value, str) else raw_value
+    if isinstance(value, list):
+        assert len(value) == 1, f"unexpected multi-target base_score: {raw_value}"
+        value = value[0]
+    return float(value)
+
+
+def test_xgboost_base_score_parser_formats() -> None:
+    from bdt2cpp.core.parser import ModelParser
+
+    assert ModelParser._parse_xgboost_base_score("0.5") == 0.5
+    assert ModelParser._parse_xgboost_base_score("[0.5]") == 0.5
+    with pytest.raises(ValueError):
+        ModelParser._parse_xgboost_base_score("[0.1, 0.2]")
+
+
 @xgb_requires_v2
 def test_xgboost_base_score_extraction() -> None:
     np.random.seed(42)
@@ -38,8 +57,7 @@ def test_xgboost_base_score_extraction() -> None:
     params = {"objective": "reg:squarederror", "max_depth": 4, "eta": 0.3}
     model = xgb.train(params, dtrain, num_boost_round=10)
 
-    config = json.loads(model.save_config())
-    expected_base_score = float(config["learner"]["learner_model_param"]["base_score"])
+    expected_base_score = _expected_base_score(model)
     print(f"Expected base_score from config: {expected_base_score}")
 
     from bdt2cpp.core.parser import ModelParser
@@ -73,10 +91,7 @@ def test_xgboost_gen_header_contains_base_score() -> None:
             model, save_path=path, method="if_else", namespace="xgb_test"
         )
         content = path.read_text()
-        config = json.loads(model.save_config())
-        expected_base_score = float(
-            config["learner"]["learner_model_param"]["base_score"]
-        )
+        expected_base_score = _expected_base_score(model)
 
         if expected_base_score != 0.0:
             assert (

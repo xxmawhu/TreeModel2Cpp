@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from typing import TYPE_CHECKING, Any
 
@@ -94,6 +95,30 @@ class ModelParser:
             use_strict_lt=self.model_type != ModelType.LIGHTGBM,
         )
 
+    @staticmethod
+    def _parse_xgboost_base_score(raw_value: Any) -> float:
+        """Parse base_score from XGBoost save_config().
+
+        XGBoost <= 3.0 stores a scalar string such as ``"5E-1"``.
+        XGBoost >= 3.1 stores a JSON array string such as ``"[5E-1]"``.
+        Multi-target models store multiple values and are not supported by
+        the scalar generated predictor; reject them explicitly.
+        """
+        value = raw_value
+        if isinstance(value, str):
+            value = json.loads(value)
+
+        if isinstance(value, list):
+            if len(value) != 1:
+                raise ValueError(
+                    f"XGBoost multi-target base_score is not supported: {raw_value!r}"
+                )
+            value = value[0]
+
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"Unsupported XGBoost base_score: {raw_value!r}")
+        return float(value)
+
     @logger.catch(reraise=True)
     def _parse_xgboost(self, booster: Any) -> list[TreeData]:
         """Parse XGBoost Booster, with fallback for old versions (< 1.0).
@@ -103,7 +128,6 @@ class ModelParser:
             2. Fallback to text dump via ``get_dump()`` (XGBoost >= 0.72)
         """
         logger.info("Parsing XGBoost Booster object")
-        import json
 
         # Try to get base_score and num_trees from save_config (XGBoost >= 1.0)
         num_trees = 0
@@ -115,10 +139,10 @@ class ModelParser:
             elif "model" in gb:
                 num_trees = int(gb["model"]["num_trees"])
 
-            base_score_str = config["learner"]["learner_model_param"].get(
+            base_score_raw = config["learner"]["learner_model_param"].get(
                 "base_score", "0"
             )
-            self.base_score = float(base_score_str)
+            self.base_score = self._parse_xgboost_base_score(base_score_raw)
             logger.info(f"XGBoost base_score = {self.base_score}")
         except (AttributeError, TypeError) as e:
             logger.debug(f"save_config() not available (XGBoost < 1.0?): {e}")
