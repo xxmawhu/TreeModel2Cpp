@@ -55,8 +55,10 @@ def test_build_so_auto_hybrid_ctypes() -> None:
         lgb.Dataset(x_train, label=y_train),
         num_boost_round=20,
     )
+    static_plan = treemodel2cpp.analyze_auto_selection(model, measure=False)
+    assert static_plan.method == "oblivious_hybrid"
     plan = treemodel2cpp.analyze_auto_selection(model)
-    assert plan.method == "oblivious_hybrid"
+    assert plan.method in ("branch_free", "oblivious_hybrid")
     samples = x_test[20:23].astype(np.float32)
     with tempfile.TemporaryDirectory() as tmpdir:
         so_path = Path(tmpdir) / "auto_hybrid.so"
@@ -84,8 +86,10 @@ def test_build_so_auto_oblivious_simd_ctypes() -> None:
         allow_writing_files=False,
     )
     model.fit(x_train, y_train)
+    static_plan = treemodel2cpp.analyze_auto_selection(model, measure=False)
+    assert static_plan.method in ("oblivious_simd", "oblivious_scalar")
     plan = treemodel2cpp.analyze_auto_selection(model)
-    assert plan.method in ("oblivious_simd", "oblivious_scalar")
+    assert plan.method in ("branch_free", "soa", "oblivious_simd", "oblivious_scalar")
     samples = x_test[:3].astype(np.float32)
     with tempfile.TemporaryDirectory() as tmpdir:
         so_path = Path(tmpdir) / "auto_oblivious.so"

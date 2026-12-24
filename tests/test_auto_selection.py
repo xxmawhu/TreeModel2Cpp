@@ -299,10 +299,20 @@ def test_auto_real_models_selection_and_consistency() -> None:
         allow_writing_files=False,
     )
     model.fit(x_train, y_train)
+    static_plan = treemodel2cpp.analyze_auto_selection(model, measure=False)
+    assert static_plan.method in ("oblivious_simd", "oblivious_scalar")
+    assert static_plan.k_histogram == {5: 50}
+    assert static_plan.lut_memory_bytes == 50 * (1 << 5) * 4
+
     plan = treemodel2cpp.analyze_auto_selection(model)
-    assert plan.method in ("oblivious_simd", "oblivious_scalar")
-    assert plan.k_histogram == {5: 50}
-    assert plan.lut_memory_bytes == 50 * (1 << 5) * 4
+    feasible = {
+        "branch_free",
+        "soa",
+        "oblivious_simd",
+        "oblivious_scalar",
+        "oblivious_hybrid",
+    }
+    assert plan.method in feasible
     expected = model.predict(samples, prediction_type="RawFormulaVal")
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -348,14 +358,17 @@ def test_auto_lightgbm_hybrid_real_model() -> None:
         lgb.Dataset(x_train, label=y_train),
         num_boost_round=50,
     )
+    static_plan = treemodel2cpp.analyze_auto_selection(model, measure=False)
+    assert static_plan.method == "oblivious_hybrid"
+    assert static_plan.k_cap == 12
+    assert len(static_plan.lut_tree_indices) == 2
+    assert len(static_plan.traversal_tree_indices) == 48
+    assert static_plan.lut_memory_bytes == ((1 << 7) + (1 << 11)) * 4
+    assert static_plan.fill_rate < 0.5
+    assert static_plan.max_depth > 12
+
     plan = treemodel2cpp.analyze_auto_selection(model)
-    assert plan.method == "oblivious_hybrid"
-    assert plan.k_cap == 12
-    assert len(plan.lut_tree_indices) == 2
-    assert len(plan.traversal_tree_indices) == 48
-    assert plan.lut_memory_bytes == ((1 << 7) + (1 << 11)) * 4
-    assert plan.fill_rate < 0.5
-    assert plan.max_depth > 12
+    assert plan.method in ("branch_free", "oblivious_hybrid")
 
     expected = model.predict(samples, raw_score=True)
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -399,9 +412,16 @@ def test_auto_xgboost_base_score_path() -> None:
         dtrain,
         num_boost_round=30,
     )
+    static_plan = treemodel2cpp.analyze_auto_selection(model, measure=False)
+    assert static_plan.method in ("oblivious_simd", "oblivious_scalar")
+    assert static_plan.k_histogram
     plan = treemodel2cpp.analyze_auto_selection(model)
-    assert plan.method in ("oblivious_simd", "oblivious_scalar")
-    assert plan.k_histogram
+    assert plan.method in (
+        "branch_free",
+        "soa",
+        "oblivious_simd",
+        "oblivious_scalar",
+    )
     samples = rng.normal(size=(20, 10)).astype(np.float32)
     expected = model.predict(xgb.DMatrix(samples), output_margin=True)
 
@@ -480,3 +500,74 @@ def test_plan_double_disables_simd_and_compiles() -> None:
             float_type="double",
             use_mavx2=False,
         )
+
+
+def test_auto_explicit_method_overrides_build_time_benchmark() -> None:
+    import lightgbm as lgb
+    from sklearn.datasets import load_breast_cancer
+    from sklearn.model_selection import train_test_split
+
+    X, y = load_breast_cancer(return_X_y=True)
+    x_train, x_test, y_train, _ = train_test_split(
+        X, y, test_size=100, random_state=42, stratify=y
+    )
+    model = lgb.train(
+        {
+            "objective": "binary",
+            "num_leaves": 31,
+            "max_depth": -1,
+            "learning_rate": 0.1,
+            "seed": 42,
+            "verbose": -1,
+            "num_threads": 1,
+        },
+        lgb.Dataset(x_train, label=y_train),
+        num_boost_round=20,
+    )
+    samples = x_test[:10].astype(np.float32)
+    expected = np.asarray(model.predict(samples, raw_score=True), dtype=np.float32)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        header = tmp / "explicit.hpp"
+        treemodel2cpp.gen_header(
+            model,
+            save_path=header,
+            namespace="explicit_test",
+            method="oblivious_hybrid",
+        )
+        text = header.read_text()
+        assert "N_LUT_TREES" in text
+        _compile_and_check(
+            tmp,
+            header,
+            samples,
+            expected,
+            namespace="explicit_test",
+            use_mavx2=detect_avx2(),
+        )
+
+
+def test_build_time_benchmark_is_cached_and_stable() -> None:
+    from catboost import CatBoostClassifier
+    from sklearn.datasets import load_breast_cancer
+    from sklearn.model_selection import train_test_split
+
+    X, y = load_breast_cancer(return_X_y=True)
+    x_train, _, y_train, _ = train_test_split(
+        X, y, test_size=100, random_state=42, stratify=y
+    )
+    model = CatBoostClassifier(
+        iterations=20,
+        depth=5,
+        learning_rate=0.1,
+        random_seed=42,
+        verbose=False,
+        allow_writing_files=False,
+    )
+    model.fit(x_train, y_train)
+    static_plan = treemodel2cpp.analyze_auto_selection(model, measure=False)
+    assert static_plan.method == "oblivious_simd"
+    first = treemodel2cpp.select_method(model)
+    second = treemodel2cpp.select_method(model)
+    assert first == second
+    assert first in ("branch_free", "soa", "oblivious_simd", "oblivious_scalar")

@@ -31,17 +31,21 @@ DEPENDENCIES:
 
 from __future__ import annotations
 
+import hashlib
+from dataclasses import replace
 from typing import Any
 
+import numpy as np
 from loguru import logger
 
+from .core.auto_bench import measure_auto_plan
 from .core.auto_plan import (
     AutoPlan,
     default_memory_budget_bytes,
     detect_avx2,
-    plan_auto_from_model,
     plan_auto_from_trees,
 )
+from .core.model_utils import ModelType
 from .core.parser import ModelParser
 
 
@@ -80,28 +84,95 @@ def get_model_stats(model: Any) -> tuple[int, int]:
     return max_depth, n_trees
 
 
+def _resolve_auto_plan(
+    model: Any,
+    *,
+    float_type: str,
+    memory_budget_bytes: int | None,
+    supports_avx2: bool | None,
+    measure: bool,
+) -> AutoPlan:
+    parser = ModelParser()
+    trees = parser.parse(model)
+    if not trees:
+        raise ValueError("No trees found in model")
+    plan = plan_auto_from_trees(
+        trees,
+        float_type=float_type,
+        memory_budget_bytes=memory_budget_bytes,
+        supports_avx2=supports_avx2,
+    )
+    if not measure:
+        return plan
+    use_strict_lt = parser.model_type == ModelType.XGBOOST
+    base_score = float(getattr(parser, "base_score", 0.0) or 0.0)
+    digest = hashlib.blake2b(digest_size=16)
+    for tree in trees:
+        digest.update(np.asarray(tree.split_feature, dtype=np.int64).tobytes())
+        digest.update(np.asarray(tree.threshold, dtype=np.float64).tobytes())
+        digest.update(np.asarray(tree.left_child, dtype=np.int64).tobytes())
+        digest.update(np.asarray(tree.right_child, dtype=np.int64).tobytes())
+        digest.update(np.asarray(tree.leaf_value, dtype=np.float64).tobytes())
+    model_key = (
+        digest.hexdigest(),
+        plan.n_trees,
+        plan.max_depth,
+        tuple(plan.k_histogram.items()),
+        round(plan.fill_rate, 9),
+        plan.lut_memory_bytes,
+        plan.estimated_soa_bytes,
+        round(base_score, 9),
+        use_strict_lt,
+    )
+    method, timings = measure_auto_plan(
+        plan,
+        trees,
+        model_key=model_key,
+        base_score=base_score,
+        use_strict_lt=use_strict_lt,
+    )
+    if method != plan.method:
+        plan = replace(
+            plan,
+            method=method,
+            reason=(
+                f"{plan.reason}; build-time benchmark chose {method} "
+                f"from {sorted(timings.items(), key=lambda kv: kv[1])}"
+            ),
+        )
+    return plan
+
+
 def analyze_auto_selection(
     model: Any,
     *,
     float_type: str = "float",
     memory_budget_bytes: int | None = None,
     supports_avx2: bool | None = None,
+    measure: bool = True,
 ) -> AutoPlan:
     """Return full auto-selection plan including k histogram and cumulative bytes.
+
+    When ``measure`` is True (default), feasible candidates are timed with a
+    build-time microbenchmark on the target machine and the fastest method is
+    written into ``plan.method``; the static guardrails still determine the
+    candidate set and ``k_cap``/LUT fields.
 
     Args:
         model: Trained model from LightGBM, XGBoost, or CatBoost.
         float_type: "float" or "double"; double disables AVX2 SIMD LUT.
         memory_budget_bytes: Read-only/LUT byte budget; defaults to 256 KiB.
         supports_avx2: Override AVX2 detection when provided.
+        measure: Run build-time microbenchmark among feasible candidates.
     """
     if model is None:
         raise TypeError("model cannot be None")
-    return plan_auto_from_model(
+    return _resolve_auto_plan(
         model,
         float_type=float_type,
         memory_budget_bytes=memory_budget_bytes,
         supports_avx2=supports_avx2,
+        measure=measure,
     )
 
 
@@ -111,19 +182,22 @@ def select_method(
     float_type: str = "float",
     memory_budget_bytes: int | None = None,
     supports_avx2: bool | None = None,
+    measure: bool = True,
 ) -> str:
     """Select the optimal inference method for a given model.
 
     Decision order:
-    1. Oblivious LUT criteria: per-tree k <= 20, cumulative
-       sum(2^k_t * float_bytes) within memory budget (default half of detected
-       L2, 256 KiB fallback), k_cap chosen by lowering from 12 until the
-       cumulative curve fits.
-       - All trees fit: oblivious_simd when AVX2 is available and float32,
-         else oblivious_scalar.
-       - Subset fits: oblivious_hybrid (LUT groups + branch_free traversal).
-    2. SoA guardrails: max_depth <= 12, fill_rate >= 0.5, estimated read-only
-       bytes within memory budget.
+    1. Static guardrails build the feasible candidate set:
+       - Oblivious LUT criteria: per-tree k <= 20, cumulative
+         sum(2^k_t * float_bytes) within memory budget, k_cap lowered from
+         12 until the curve fits; all trees -> oblivious_simd/scalar, subset
+         -> oblivious_hybrid.
+       - SoA guardrails: max_depth <= 12, fill_rate >= 0.5, estimated
+         read-only bytes within memory budget.
+       - branch_free is always a candidate.
+    2. When more than one candidate exists and ``measure`` is True (default),
+       compile each candidate header with the production generator and time
+       it on the target machine (3 repetitions median), selecting the fastest.
     3. Otherwise branch_free.
 
     Args:
@@ -131,6 +205,7 @@ def select_method(
         float_type: "float" or "double"; double disables AVX2 SIMD LUT.
         memory_budget_bytes: Override memory budget for selection.
         supports_avx2: Override AVX2 detection (deterministic tests).
+        measure: Run build-time microbenchmark among feasible candidates.
 
     Returns:
         Method name string: "oblivious_simd", "oblivious_scalar",
@@ -141,11 +216,12 @@ def select_method(
     """
     if model is None:
         raise TypeError("model cannot be None")
-    plan = plan_auto_from_model(
+    plan = _resolve_auto_plan(
         model,
         float_type=float_type,
         memory_budget_bytes=memory_budget_bytes,
         supports_avx2=supports_avx2,
+        measure=measure,
     )
     logger.info(
         "Model stats: max_depth={}, n_trees={}, k_histogram={}, "
