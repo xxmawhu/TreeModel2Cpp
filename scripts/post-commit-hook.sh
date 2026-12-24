@@ -41,6 +41,8 @@ main() {
     fi
 
     rm -f "$DIST_DIR"/treemodel2cpp-*.whl
+    # 清理 setuptools 复用目录，避免已删除模块（如历史导入包）残留进新 wheel。
+    rm -rf "$REPO_ROOT/build"
     if ! "$PYTHON" -m build --wheel --no-isolation --outdir "$DIST_DIR" "$REPO_ROOT" >>"$LOG_FILE" 2>&1; then
         log ERROR build "wheel build failed"
         echo "❌ post-commit-hook（构建失败，详见 log/$log_name）" >&2
