@@ -10,7 +10,7 @@ sys.path.insert(0, str(_PROJECT_ROOT))
 import numpy as np
 from scipy.stats import pearsonr
 import lightgbm as lgb
-from bdt2cpp.core.parser import ModelParser
+from treemodel2cpp.core.parser import ModelParser
 
 
 def test_full_path_precision():

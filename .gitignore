@@ -40,7 +40,7 @@ env/
 bench_*
 debug_*
 model_*.hpp
-bdt2cpp.zip
+treemodel2cpp.zip
 .sync_snapshots/
 temporary/
 /catboost_info/

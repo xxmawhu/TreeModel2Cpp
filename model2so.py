@@ -16,8 +16,8 @@ from pathlib import Path
 
 from loguru import logger
 
-import bdt2cpp
-from bdt2cpp.core.loader import load_model
+import treemodel2cpp
+from treemodel2cpp.core.loader import load_model
 
 
 @logger.catch(reraise=True)
@@ -126,7 +126,7 @@ Output:
     extra_flags = args.extra_flags or []
 
     try:
-        so_path = bdt2cpp.build_so(
+        so_path = treemodel2cpp.build_so(
             model,
             save_path=save_path,
             method=args.method,

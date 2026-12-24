@@ -117,7 +117,7 @@
 **示例**：
 ```python
 # 10棵树，深度5，20特征
-bdt2cpp.gen_header(model, method="oblivious_scalar")
+treemodel2cpp.gen_header(model, method="oblivious_scalar")
 # 预期延迟: ~50 ns total
 ```
 
@@ -135,7 +135,7 @@ bdt2cpp.gen_header(model, method="oblivious_scalar")
 **示例**：
 ```python
 # 50棵树，深度5，100特征
-bdt2cpp.gen_header(model, method="if_else")
+treemodel2cpp.gen_header(model, method="if_else")
 # 预期延迟: ~15 ns/tree
 ```
 
@@ -153,7 +153,7 @@ bdt2cpp.gen_header(model, method="if_else")
 **示例**：
 ```python
 # 100棵树，深度6，200特征
-bdt2cpp.gen_header(model, method="branch_free", group_size=10)
+treemodel2cpp.gen_header(model, method="branch_free", group_size=10)
 # 预期延迟: ~12 ns/tree
 ```
 
@@ -171,7 +171,7 @@ bdt2cpp.gen_header(model, method="branch_free", group_size=10)
 **示例**：
 ```python
 # 16棵树，深度5，20特征，k=8
-bdt2cpp.gen_header(model, method="oblivious_simd")
+treemodel2cpp.gen_header(model, method="oblivious_simd")
 # 预期延迟: ~4.5 ns/tree (SIMD并行)
 ```
 

@@ -60,7 +60,7 @@ lint_stage() {
         log ERROR lint "ruff format --check failed"
         failed=1
     fi
-    if ! "$PYTHON" -m mypy --ignore-missing-imports bdt2cpp treemodel2cpp >>"$LOG_FILE" 2>&1; then
+    if ! "$PYTHON" -m mypy --ignore-missing-imports treemodel2cpp >>"$LOG_FILE" 2>&1; then
         log ERROR lint "mypy failed"
         failed=1
     fi

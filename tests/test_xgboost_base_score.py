@@ -19,7 +19,7 @@ tempfile.tempdir = str(_TMP_DIR)
 import numpy as np  # noqa: E402
 import xgboost as xgb  # noqa: E402
 
-import bdt2cpp  # noqa: E402
+import treemodel2cpp  # noqa: E402
 
 XGBOOST_SUPPORTED = Version(xgb.__version__) >= Version("2.0.0")
 xgb_requires_v2 = pytest.mark.skipif(
@@ -39,7 +39,7 @@ def _expected_base_score(model) -> float:
 
 
 def test_xgboost_base_score_parser_formats() -> None:
-    from bdt2cpp.core.parser import ModelParser
+    from treemodel2cpp.core.parser import ModelParser
 
     assert ModelParser._parse_xgboost_base_score("0.5") == 0.5
     assert ModelParser._parse_xgboost_base_score("[0.5]") == 0.5
@@ -60,7 +60,7 @@ def test_xgboost_base_score_extraction() -> None:
     expected_base_score = _expected_base_score(model)
     print(f"Expected base_score from config: {expected_base_score}")
 
-    from bdt2cpp.core.parser import ModelParser
+    from treemodel2cpp.core.parser import ModelParser
 
     parser = ModelParser()
     trees = parser.parse(model)
@@ -87,7 +87,7 @@ def test_xgboost_gen_header_contains_base_score() -> None:
         path = Path(f.name)
 
     try:
-        bdt2cpp.gen_header(
+        treemodel2cpp.gen_header(
             model, save_path=path, method="if_else", namespace="xgb_test"
         )
         content = path.read_text()
@@ -114,7 +114,7 @@ def test_xgboost_prediction_consistency() -> None:
     params = {"objective": "reg:squarederror", "max_depth": 4, "eta": 0.3}
     model = xgb.train(params, dtrain, num_boost_round=10)
 
-    from bdt2cpp.core.parser import ModelParser
+    from treemodel2cpp.core.parser import ModelParser
 
     parser = ModelParser()
     parser.parse(model)
@@ -127,7 +127,9 @@ def test_xgboost_prediction_consistency() -> None:
             path = Path(f.name)
 
         try:
-            bdt2cpp.gen_header(model, save_path=path, method=method, namespace="test")
+            treemodel2cpp.gen_header(
+                model, save_path=path, method=method, namespace="test"
+            )
             content = path.read_text()
 
             if base_score != 0.0:
@@ -154,7 +156,7 @@ def test_lightgbm_base_score_is_zero() -> None:
     params = {"objective": "regression", "num_leaves": 8, "verbose": -1}
     model = lgb.train(params, train_data, num_boost_round=5)
 
-    from bdt2cpp.core.parser import ModelParser
+    from treemodel2cpp.core.parser import ModelParser
 
     parser = ModelParser()
     parser.parse(model)

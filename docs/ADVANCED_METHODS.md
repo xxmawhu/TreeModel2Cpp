@@ -1,6 +1,6 @@
 # 高级方法详解
 
-bdt2cpp 支持多种实现方法，以下是不常用但可能适用于特定场景的方法。
+treemodel2cpp 支持多种实现方法，以下是不常用但可能适用于特定场景的方法。
 
 ## 方法总览
 
@@ -17,14 +17,14 @@ bdt2cpp 支持多种实现方法，以下是不常用但可能适用于特定场
 **原理**: 将树转为对称树 (每层统一分裂条件)，生成查找表 (LUT)。推理时按特征值组合索引 LUT，O(1) 查表。
 
 ```python
-import bdt2cpp
+import treemodel2cpp
 
 # 检查 k 值 (唯一 split 数)
-k_values = bdt2cpp.get_oblivious_k_values(model)
+k_values = treemodel2cpp.get_oblivious_k_values(model)
 max_k = max(k_values)
 
 if max_k <= 12:
-    bdt2cpp.gen_header(model, save_path="model.hpp", method="oblivious_scalar")
+    treemodel2cpp.gen_header(model, save_path="model.hpp", method="oblivious_scalar")
 else:
     print(f"Max k={max_k}, oblivious methods not feasible")
 ```
@@ -45,7 +45,7 @@ g++ -std=c++17 -O3 -o main main.cpp
 **性能**: **所有方法中最快** (2.15 ns/tree)
 
 ```python
-bdt2cpp.gen_header(model, save_path="model.hpp", method="oblivious_simd")
+treemodel2cpp.gen_header(model, save_path="model.hpp", method="oblivious_simd")
 ```
 
 编译:
@@ -70,7 +70,7 @@ g++ -std=c++17 -O3 -mavx2 -o main main.cpp
 **劣势**: 树数量增长时代码体积膨胀 → 指令缓存 miss → 延迟非线性增长。
 
 ```python
-bdt2cpp.gen_header(model, save_path="model.hpp", method="if_else")
+treemodel2cpp.gen_header(model, save_path="model.hpp", method="if_else")
 ```
 
 编译:
@@ -86,8 +86,8 @@ g++ -std=c++17 -Os -o main main.cpp
 
 ```python
 # 可选: remap 特征 ID，高频特征映射到 0-7
-bdt2cpp.gen_header(model, save_path="model.hpp", method="simd", remap_features=True)
-remap = bdt2cpp.get_feature_remap()
+treemodel2cpp.gen_header(model, save_path="model.hpp", method="simd", remap_features=True)
+remap = treemodel2cpp.get_feature_remap()
 ```
 
 编译:
@@ -108,7 +108,7 @@ g++ -std=c++17 -O3 -mavx2 -o main main.cpp
 ```
 选择流程:
   1. CatBoost 对称树? → oblivious_simd (2.15 ns/tree, 最快)
-  2. 检查 k 值: bdt2cpp.get_oblivious_k_values(model)
+  2. 检查 k 值: treemodel2cpp.get_oblivious_k_values(model)
      max(k) ≤ 12? → oblivious_scalar / oblivious_simd
   3. 树数量 ≥ 500 + AVX2? → soa (5.12 ns/tree)
   4. 树数量 50-500? → branch_free (12 ns/tree)

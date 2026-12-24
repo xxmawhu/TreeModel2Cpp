@@ -2,7 +2,7 @@
 
 将 LightGBM/XGBoost/CatBoost 树模型编译为 **零依赖 .so 共享库**，提供 C API `float predict(float* fv)`。
 
-发行名：`treemodel2cpp`；导入包：`bdt2cpp`（兼容历史名称）或 `treemodel2cpp`（别名）。
+发行名与导入包均为 `treemodel2cpp`。
 
 ## 功能特性
 
@@ -45,13 +45,13 @@ python3 model2so.py --modelpath model.joblib --savepath model.so --std c++20
 ### Python API
 
 ```python
-import bdt2cpp
+import treemodel2cpp
 
 # 编译为 .so (自动检测 C++ 标准，零 libstdc++ 依赖)
-bdt2cpp.build_so(model, save_path="model.so", method="soa")
+treemodel2cpp.build_so(model, save_path="model.so", method="soa")
 
 # 或生成 C++ 头文件
-bdt2cpp.gen_header(model, save_path="model.hpp", method="branch_free")
+treemodel2cpp.gen_header(model, save_path="model.hpp", method="branch_free")
 ```
 
 ### 调用 .so
@@ -129,15 +129,15 @@ int main() {
 
 ```python
 import lightgbm as lgb
-import bdt2cpp
+import treemodel2cpp
 
 model = lgb.train(params, train_data, num_boost_round=100)
 
 # soa (≥500树，5.12 ns/tree，需 AVX2)
-bdt2cpp.gen_header(model, save_path="model.hpp", method="soa", namespace="ml")
+treemodel2cpp.gen_header(model, save_path="model.hpp", method="soa", namespace="ml")
 
 # branch_free (50-500树，12 ns/tree)
-bdt2cpp.gen_header(model, save_path="model.hpp", method="branch_free", namespace="ml")
+treemodel2cpp.gen_header(model, save_path="model.hpp", method="branch_free", namespace="ml")
 ```
 
 ### 2. predict 重载
@@ -289,7 +289,7 @@ python3 model2so.py --modelpath MODEL --savepath OUTPUT.so [OPTIONS]
 将模型编译为零依赖 .so，导出纯 C ABI：`extern "C" float predict(float* fv)`
 
 ```python
-bdt2cpp.build_so(
+treemodel2cpp.build_so(
     model,                  # 模型对象
     save_path="model.so",   # 输出 .so 路径
     method="soa",           # "soa" 或 "branch_free"
@@ -303,7 +303,7 @@ bdt2cpp.build_so(
 ### gen_header()
 
 ```python
-bdt2cpp.gen_header(
+treemodel2cpp.gen_header(
     model,                  # 模型对象
     save_path="model.hpp",  # 输出头文件路径
     namespace=None,         # C++ 命名空间

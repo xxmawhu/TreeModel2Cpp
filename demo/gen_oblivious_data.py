@@ -33,9 +33,9 @@ model = lgb.train(params, lgb.Dataset(X, label=y), num_boost_round=100)
 import sys
 
 sys.path.insert(0, "/opt/lib/site-packages")
-import bdt2cpp
+import treemodel2cpp
 
-trees = bdt2cpp.ModelParser().parse(model)
+trees = treemodel2cpp.ModelParser().parse(model)
 print(f"Parsed {len(trees)} trees, max_depth=5, num_leaves=31")
 
 # 转换为 oblivious 树（by_level 方法）

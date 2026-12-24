@@ -26,12 +26,14 @@ params = {
 }
 model = lgb.train(params, train_data, num_boost_round=100)
 
-import bdt2cpp
+import treemodel2cpp
 
 for method in ["if_else", "branch_free", "bool_opr", "simd", "soa"]:
     save_path = f"demo/model_{method}.hpp"
     namespace = f"ml_{method}"
-    bdt2cpp.gen_header(model, save_path=save_path, namespace=namespace, method=method)
+    treemodel2cpp.gen_header(
+        model, save_path=save_path, namespace=namespace, method=method
+    )
     logger.info(f"Generated {save_path} (method={method})")
 
 logger.info("All demo files regenerated!")

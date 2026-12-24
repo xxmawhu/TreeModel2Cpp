@@ -15,10 +15,10 @@ _TMP_DIR = Path(__file__).resolve().parent / ".tmp-pytest"
 _TMP_DIR.mkdir(parents=True, exist_ok=True)
 tempfile.tempdir = str(_TMP_DIR)
 
-import bdt2cpp  # noqa: E402
-from bdt2cpp.core.ds_tree import predict_original_scalar  # noqa: E402
-from bdt2cpp.core.tree import TreeData  # noqa: E402
-from bdt2cpp.generators.soa_nopad_generator import SoaNoPadGenerator  # noqa: E402
+import treemodel2cpp  # noqa: E402
+from treemodel2cpp.core.ds_tree import predict_original_scalar  # noqa: E402
+from treemodel2cpp.core.tree import TreeData  # noqa: E402
+from treemodel2cpp.generators.soa_nopad_generator import SoaNoPadGenerator  # noqa: E402
 
 
 def test_to_oblivious_full_path_close_same_feature_thresholds() -> None:
@@ -136,7 +136,7 @@ int main() {{
 def test_catboost_boundary_uses_le_and_operators() -> None:
     """CatBoost uses <= on borders; generated methods must honor that."""
     from catboost import CatBoostRegressor
-    from bdt2cpp.core.parser import ModelParser
+    from treemodel2cpp.core.parser import ModelParser
 
     x_train = np.array([[0.0], [1.0], [0.0], [1.0]], dtype=np.float32)
     y_train = np.array([0.0, 1.0, 0.0, 1.0], dtype=np.float32)
@@ -164,7 +164,7 @@ def test_catboost_boundary_uses_le_and_operators() -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
         tmpdir_path = Path(tmpdir)
         soa_header = tmpdir_path / "catboost_soa.hpp"
-        bdt2cpp.gen_header(
+        treemodel2cpp.gen_header(
             model, save_path=soa_header, namespace="cat_test", method="soa"
         )
         soa_text = soa_header.read_text()
@@ -172,7 +172,7 @@ def test_catboost_boundary_uses_le_and_operators() -> None:
         assert "_CMP_GE_OS" not in soa_text
 
         oblivious_header = tmpdir_path / "catboost_obl.hpp"
-        bdt2cpp.gen_header(
+        treemodel2cpp.gen_header(
             model,
             save_path=oblivious_header,
             namespace="cat_test",

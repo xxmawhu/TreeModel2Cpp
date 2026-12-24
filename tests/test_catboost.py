@@ -22,7 +22,7 @@ sys.path.insert(0, str(_PROJECT_ROOT))
 _TMP_DIR = Path(__file__).resolve().parent / ".tmp-pytest"
 _TMP_DIR.mkdir(parents=True, exist_ok=True)
 tempfile.tempdir = str(_TMP_DIR)
-import bdt2cpp  # noqa: E402
+import treemodel2cpp  # noqa: E402
 
 N_FEATURES = 50
 N_SAMPLES = 100
@@ -133,7 +133,7 @@ def test_catboost_regressor():
         tmpdir = Path(tmpdir)
         header_path = tmpdir / "catboost_reg.hpp"
 
-        bdt2cpp.gen_header(
+        treemodel2cpp.gen_header(
             model,
             save_path=str(header_path),
             namespace="ml",
@@ -164,7 +164,7 @@ def test_catboost_classifier():
         tmpdir = Path(tmpdir)
         header_path = tmpdir / "catboost_cls.hpp"
 
-        bdt2cpp.gen_header(
+        treemodel2cpp.gen_header(
             model,
             save_path=str(header_path),
             namespace="ml",

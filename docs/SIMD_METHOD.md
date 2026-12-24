@@ -48,7 +48,7 @@
 - 用户需手动重排输入特征向量
 
 ```python
-gen = bdt2cpp.SimdGenerator(remap_features=True, n_features=50)
+gen = treemodel2cpp.SimdGenerator(remap_features=True, n_features=50)
 gen.generate(trees, Path("model.hpp"))
 remap = gen.get_feature_remap()
 
@@ -62,16 +62,16 @@ result = ml::predict(fv_remapped, 50)
 ## 使用方法
 
 ```python
-import bdt2cpp
+import treemodel2cpp
 import lightgbm as lgb
 
 model = lgb.train(params, train_data, num_boost_round=100)
 
 # 基本用法
-bdt2cpp.gen_header(model, save_path="model.hpp", method="simd")
+treemodel2cpp.gen_header(model, save_path="model.hpp", method="simd")
 
 # 带 feature remapping
-gen = bdt2cpp.SimdGenerator(namespace="ml", remap_features=True, n_features=50)
+gen = treemodel2cpp.SimdGenerator(namespace="ml", remap_features=True, n_features=50)
 gen.generate(model_trees, Path("model.hpp"))
 ```
 

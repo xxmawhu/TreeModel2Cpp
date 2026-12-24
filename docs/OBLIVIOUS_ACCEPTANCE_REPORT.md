@@ -87,10 +87,10 @@ float result = lut[idx];
 
 | 文件 | 描述 |
 |------|------|
-| `bdt2cpp/core/tree.py` | `to_oblivious_full_path()` 方法实现 |
-| `bdt2cpp/generators/oblivious_generator.py` | Generator 基类 |
-| `bdt2cpp/generators/oblivious_scalar_generator.py` | Scalar LUT 版本 |
-| `bdt2cpp/generators/oblivious_simd_generator.py` | AVX2 SIMD 版本 |
+| `treemodel2cpp/core/tree.py` | `to_oblivious_full_path()` 方法实现 |
+| `treemodel2cpp/generators/oblivious_generator.py` | Generator 基类 |
+| `treemodel2cpp/generators/oblivious_scalar_generator.py` | Scalar LUT 版本 |
+| `treemodel2cpp/generators/oblivious_simd_generator.py` | AVX2 SIMD 版本 |
 | `tests/test_full_path_algorithm.py` | 正确性验证测试 |
 | `notion.md` | 算法文档 |
 
@@ -125,7 +125,7 @@ float result = lut[idx];
 ## API 使用示例
 
 ```python
-import bdt2cpp
+import treemodel2cpp
 import lightgbm as lgb
 
 # 训练模型
@@ -133,7 +133,7 @@ model = lgb.LGBMRegressor(n_estimators=5, max_depth=4)
 model.fit(X, y)
 
 # 生成 oblivious 头文件（精确转换）
-bdt2cpp.gen_header(
+treemodel2cpp.gen_header(
     model.booster_,
     save_path="model_oblivious.hpp",
     method="oblivious_scalar",  # 或 "oblivious_simd"

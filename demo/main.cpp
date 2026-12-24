@@ -89,7 +89,7 @@ void benchmark(const char* name, Func func, double timer_overhead_ns) {
 
 int main() {
     printf("============================================================\n");
-    printf("bdt2cpp Benchmark (vector overhead excluded)\n");
+    printf("treemodel2cpp Benchmark (vector overhead excluded)\n");
     printf("============================================================\n");
     printf("Config: depth=5, leaves=40, trees=100\n");
     printf("Method: %d runs, %d iter/run\n\n", N_RUNS, N_ITER);

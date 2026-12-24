@@ -9,8 +9,8 @@
 - 项目级别：`base_lib=true`（Python 基础库，供其他项目调用），其余维度为 false。
 - 功能：接手旧项目 `tree-model-deploy`，将 LightGBM / XGBoost / CatBoost 树模型转换为 C/C++ 头文件与独立 `.so`；
   提供 Python API 与命令行工具，发布到 PyPI，并维护 Notion 文档。
-- 旧项目路径 `/mnt/beegfs_data/usr/maxx/bdt2cpp/tree-model-deploy/` 只读参考，不修改。
-- 兼容包名：发布名 `treemodel2cpp`，主导入包 `bdt2cpp`；同时提供 `treemodel2cpp` 顶层别名包。
+- 旧项目 `tree-model-deploy` 只读参考，不修改。
+- 包名：发布名与导入包均为 `treemodel2cpp`。
 
 ## 适用 skill
 
@@ -26,7 +26,7 @@
 ## 目录与运行约定
 
 - 运行时目录只允许位于项目根：`issues/`、`plan/`、`log/`、`end_task/`、`tmp-issues/`、`.var/`、`notion-docs/`、`data/`。
-- 源码包：`bdt2cpp/`（实现）；`treemodel2cpp/`（别名导出）。命令行入口：`model2so.py`。
+- 源码包：`treemodel2cpp/`（实现）。命令行入口：`model2so.py`。
 - 测试：`pytest tests/`；pytest 临时目录固定为 `tests/.tmp-pytest/`。
 - 日志：loguru 输出 `./log/` 一级目录，按小时轮换，文件名含 `YYYYMMDDTHH`。
 - git hook 由 pre-commit 框架管理：`scripts/setup-pre-commit.sh`、`scripts/commit-hook.sh`、`scripts/post-merge-hook.sh`。

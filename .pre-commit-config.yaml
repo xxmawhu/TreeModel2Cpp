@@ -18,7 +18,7 @@ repos:
         stages: [pre-commit]
       - id: mypy
         name: mypy
-        entry: /opt/miniconda3/bin/python3 -m mypy --ignore-missing-imports --no-error-summary bdt2cpp treemodel2cpp
+        entry: /opt/miniconda3/bin/python3 -m mypy --ignore-missing-imports --no-error-summary treemodel2cpp
         language: system
         types: [python]
         pass_filenames: false

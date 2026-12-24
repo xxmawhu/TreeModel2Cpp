@@ -164,7 +164,7 @@ Level 4: feature 1 (众数)
 ### 1. 禁止用于生产环境
 ```python
 # ⚠️ 不推荐
-bdt2cpp.gen_header(model, method="oblivious_simd")
+treemodel2cpp.gen_header(model, method="oblivious_simd")
 ```
 
 ### 2. 仅适用场景
@@ -219,7 +219,7 @@ def assign_leaf_correct(node_id, d, ob_idx):
 
 - CatBoost: "Oblivious Trees for Gradient Boosting" (2017)
 - "Learning Decision Trees with Oblivious Constraints" (ICML 2019)
-- 当前实现: `bdt2cpp/core/tree.py:to_oblivious()`
+- 当前实现: `treemodel2cpp/core/tree.py:to_oblivious()`
 
 ---
 
