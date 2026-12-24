@@ -301,6 +301,7 @@ treemodel2cpp.build_so(
     compiler="g++",         # g++ 路径
     std=None,               # C++ 标准 (None=自动检测)
     extra_flags=None,       # 额外编译参数
+    accum_double=False,     # 叶值累加用 double（返回仍为 float_type）
 )
 ```
 
@@ -315,6 +316,7 @@ treemodel2cpp.gen_header(
     float_type="float",     # "float" 或 "double"
     method="auto",          # 同上
     group_size=None,        # branch_free 分组大小 (None=自动)
+    accum_double=False,     # 叶值累加用 double，predict 返回 double（不支持 cstyle=True）
 )
 ```
 

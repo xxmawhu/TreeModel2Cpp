@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ..core.tree import _fmt_threshold
 from .oblivious_generator import ObliviousForestData, ObliviousGenerator
 
 
@@ -35,6 +36,7 @@ class ObliviousSimdGenerator(ObliviousGenerator):
         max_k: int = 20,
         base_score: float = 0.0,
         use_strict_lt: bool = False,
+        accum_double: bool = False,
     ) -> None:
         super().__init__(
             namespace=namespace,
@@ -42,6 +44,7 @@ class ObliviousSimdGenerator(ObliviousGenerator):
             max_k=max_k,
             base_score=base_score,
             use_strict_lt=use_strict_lt,
+            accum_double=accum_double,
         )
 
     def _get_extra_includes(self) -> list[str]:
@@ -53,8 +56,11 @@ class ObliviousSimdGenerator(ObliviousGenerator):
 
     def _generate_predict_function(self, data: ObliviousForestData) -> str:
         ft = self.float_type
+        rt = self.predict_type
         sfx = self.suffix
         init_val = f"{self.base_score}{sfx}" if self.base_score != 0.0 else f"0.0{sfx}"
+        if self.accum_double:
+            init_val = f"static_cast<double>({init_val})"
 
         # LightGBM (<=): bit=1 when fv > th → _CMP_GT_OS
         # XGBoost (<):  bit=1 when fv >= th → _CMP_GE_OS
@@ -76,9 +82,9 @@ class ObliviousSimdGenerator(ObliviousGenerator):
                 " * Thread-safe. Requires -mavx2 compile flag.",
                 " */",
                 '__attribute__((optimize("O3")))',
-                f"inline {ft} predict(const {ft}* features, size_t n_features) {{",
+                f"inline {rt} predict(const {ft}* features, size_t n_features) {{",
                 "    (void)n_features;",
-                f"    {ft} total = static_cast<{ft}>({init_val});",
+                f"    {rt} total = {init_val};",
                 "",
             ]
         )
@@ -92,7 +98,9 @@ class ObliviousSimdGenerator(ObliviousGenerator):
 
         if n_groups > 0:
             gfi_str = ", ".join(str(v) for v in gfi)
-            gth_str = ", ".join(self._ff(v) for v in gth)
+            gth_str = ", ".join(
+                _fmt_threshold(v, self.use_strict_lt, self.float_type) for v in gth
+            )
             glv_str = ", ".join(self._ff(v) for v in glv)
 
             lines.extend(
@@ -121,8 +129,16 @@ class ObliviousSimdGenerator(ObliviousGenerator):
                     "        alignas(32) int ii[8];",
                     "        _mm256_store_si256((__m256i*)ii, idx);",
                     f"        const {ft}* gl = glv + g * 8 * {n_leaves};",
-                    f"        total += gl[ii[0]] + gl[{n_leaves} + ii[1]] + gl[{2 * n_leaves} + ii[2]] + gl[{3 * n_leaves} + ii[3]]",
-                    f"              + gl[{4 * n_leaves} + ii[4]] + gl[{5 * n_leaves} + ii[5]] + gl[{6 * n_leaves} + ii[6]] + gl[{7 * n_leaves} + ii[7]];",
+                    (
+                        f"        total += (double)gl[ii[0]] + (double)gl[{n_leaves} + ii[1]] + (double)gl[{2 * n_leaves} + ii[2]] + (double)gl[{3 * n_leaves} + ii[3]]"
+                        if self.accum_double
+                        else f"        total += gl[ii[0]] + gl[{n_leaves} + ii[1]] + gl[{2 * n_leaves} + ii[2]] + gl[{3 * n_leaves} + ii[3]]"
+                    ),
+                    (
+                        f"              + (double)gl[{4 * n_leaves} + ii[4]] + (double)gl[{5 * n_leaves} + ii[5]] + (double)gl[{6 * n_leaves} + ii[6]] + (double)gl[{7 * n_leaves} + ii[7]];"
+                        if self.accum_double
+                        else f"              + gl[{4 * n_leaves} + ii[4]] + gl[{5 * n_leaves} + ii[5]] + gl[{6 * n_leaves} + ii[6]] + gl[{7 * n_leaves} + ii[7]];"
+                    ),
                     "    }",
                     "",
                 ]
@@ -142,7 +158,9 @@ class ObliviousSimdGenerator(ObliviousGenerator):
                     rlv.append(data.leaf_values[t * n_leaves + li])
 
             rfi_str = ", ".join(str(v) for v in rfi)
-            rth_str = ", ".join(self._ff(v) for v in rth)
+            rth_str = ", ".join(
+                _fmt_threshold(v, self.use_strict_lt, self.float_type) for v in rth
+            )
             rlv_str = ", ".join(self._ff(v) for v in rlv)
 
             lines.extend(
@@ -158,7 +176,9 @@ class ObliviousSimdGenerator(ObliviousGenerator):
                     "        int idx = 0;",
                     "        for (int d = 0; d < DEPTH; d++)",
                     f"            idx |= (features[rfi[t * DEPTH + d]] {scalar_cmp} rth[t * DEPTH + d]) << d;",
-                    "        total += rlv[t * N_LEAVES + idx];",
+                    f"        total += static_cast<{rt}>(rlv[t * N_LEAVES + idx]);"
+                    if self.accum_double
+                    else "        total += rlv[t * N_LEAVES + idx];",
                     "    }",
                 ]
             )

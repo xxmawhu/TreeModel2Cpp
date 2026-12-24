@@ -229,6 +229,7 @@ def gen_header(
     float_type: str = "float",
     method: MethodType = "auto",
     group_size: int | None = None,
+    accum_double: bool = False,
 ) -> None:
     """Generate C/C++ header file from trained tree model.
 
@@ -254,6 +255,10 @@ def gen_header(
             fill_rate>=0.5, estimated read-only bytes within budget),
             otherwise "branch_free".
         group_size: Number of trees per function (None=auto, 0=no grouping, 1-100=explicit)
+        accum_double: Accumulate leaf values in double while keeping leaf
+            storage at float_type. Reduces float32 summation drift for all
+            supported C++ generators; returns double from predict(). Not
+            supported with cstyle=True.
 
     Raises:
         TypeError: If model is None or unsupported type
@@ -302,6 +307,9 @@ def gen_header(
     # XGBoost uses strict less-than (<); LightGBM and CatBoost use <=
     use_strict_lt = parser.model_type == ModelType.XGBOOST
 
+    if accum_double and cstyle:
+        raise ValueError("accum_double=True is not supported with cstyle=True")
+
     if cstyle:
         generator: Generator = CGenerator(
             float_type=float_type,
@@ -315,6 +323,7 @@ def gen_header(
             float_type=float_type,
             base_score=base_score,
             use_strict_lt=use_strict_lt,
+            accum_double=accum_double,
         )
     elif resolved_method == "oblivious_simd":
         generator = ObliviousSimdGenerator(
@@ -322,6 +331,7 @@ def gen_header(
             float_type=float_type,
             base_score=base_score,
             use_strict_lt=use_strict_lt,
+            accum_double=accum_double,
         )
     elif resolved_method == "oblivious_hybrid":
         generator = ObliviousHybridGenerator(
@@ -329,6 +339,7 @@ def gen_header(
             float_type=float_type,
             base_score=base_score,
             use_strict_lt=use_strict_lt,
+            accum_double=accum_double,
         )
     elif resolved_method == "soa":
         generator = SoaNoPadGenerator(
@@ -336,6 +347,7 @@ def gen_header(
             float_type=float_type,
             base_score=base_score,
             use_strict_lt=use_strict_lt,
+            accum_double=accum_double,
         )
     else:
         generator = CPPGenerator(
@@ -344,6 +356,7 @@ def gen_header(
             method=resolved_method,  # type: ignore[arg-type]
             group_size=group_size,
             base_score=base_score,
+            accum_double=accum_double,
         )
 
     generator.generate(trees, save_path)
@@ -392,6 +405,7 @@ def build_so(
     extra_flags: list[str] | None = None,
     compiler: str | Path = "g++",
     std: str | None = None,
+    accum_double: bool = False,
 ) -> Path:
     """Build shared library (.so) from trained tree model with C API.
 
@@ -415,6 +429,8 @@ def build_so(
         compiler: Path to g++ executable (default: "g++")
         std: C++ standard to use (e.g., "c++17", "c++20", "c++23").
              Auto-detect highest supported if None.
+        accum_double: Accumulate leaf values in double internally; the C ABI
+             still returns float_type (single final rounding).
 
     Returns:
         Path to the generated .so file
@@ -492,6 +508,7 @@ def build_so(
             cstyle=False,
             float_type=float_type,
             method=resolved_method,  # type: ignore[arg-type]
+            accum_double=accum_double,
         )
 
         wrapper_code = _generate_wrapper_cpp(float_type, n_features)

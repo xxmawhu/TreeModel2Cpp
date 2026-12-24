@@ -64,6 +64,7 @@ class ObliviousHybridGenerator(Generator):
         k_cap_max: int = 12,
         memory_budget_bytes: int | None = None,
         supports_avx2: bool | None = None,
+        accum_double: bool = False,
     ) -> None:
         self.namespace = namespace
         self.float_type = float_type
@@ -73,6 +74,7 @@ class ObliviousHybridGenerator(Generator):
         self.k_cap_max = k_cap_max
         self.memory_budget_bytes = memory_budget_bytes
         self.supports_avx2 = supports_avx2
+        self.accum_double = accum_double
 
     def generate(self, trees: list[TreeData], output_path: Path) -> None:
         content = self._build_header(trees)
@@ -138,6 +140,7 @@ class ObliviousHybridGenerator(Generator):
                         max_k=self.max_k,
                         base_score=0.0,
                         use_strict_lt=self.use_strict_lt,
+                        accum_double=self.accum_double,
                     )
                 )
             else:
@@ -147,6 +150,7 @@ class ObliviousHybridGenerator(Generator):
                     max_k=self.max_k,
                     base_score=0.0,
                     use_strict_lt=self.use_strict_lt,
+                    accum_double=self.accum_double,
                 )
             sub_header = sub_gen._build_header(group_trees)
             lines.append(self._strip_preamble(sub_header))
@@ -161,6 +165,7 @@ class ObliviousHybridGenerator(Generator):
                 method="branch_free",
                 group_size=None,
                 base_score=0.0,
+                accum_double=self.accum_double,
             )
             trav_header = trav_gen._build_header(traversal)
             lines.append(self._strip_preamble(trav_header))
@@ -170,6 +175,11 @@ class ObliviousHybridGenerator(Generator):
             )
 
         init_val = _fmt_float(self.base_score, sfx)
+        rt = "double" if self.accum_double else ft
+        if self.accum_double:
+            init_val = f"static_cast<double>({init_val})"
+        else:
+            init_val = f"static_cast<{ft}>({init_val})"
         if self.namespace:
             lines.append(f"namespace {self.namespace} {{")
             lines.append("")
@@ -184,9 +194,9 @@ class ObliviousHybridGenerator(Generator):
                 " * Single sample prediction (per-tree hybrid LUT + traversal).",
                 " * Thread-safe.",
                 " */",
-                f"inline {ft} predict(const {ft}* features, size_t n_features) {{",
+                f"inline {rt} predict(const {ft}* features, size_t n_features) {{",
                 "    (void)n_features;",
-                f"    {ft} pv = static_cast<{ft}>({init_val});",
+                f"    {rt} pv = {init_val};",
             ]
         )
         for sub_name, comment in calls:
@@ -201,7 +211,7 @@ class ObliviousHybridGenerator(Generator):
                 "/**",
                 " * Single sample prediction (vector overload).",
                 " */",
-                f"inline {ft} predict(const std::vector<{ft}>& features) {{",
+                f"inline {rt} predict(const std::vector<{ft}>& features) {{",
                 "    return predict(features.data(), features.size());",
                 "}",
                 "",
@@ -209,7 +219,7 @@ class ObliviousHybridGenerator(Generator):
                 " * Single sample prediction (array overload).",
                 " */",
                 "template <size_t N>",
-                f"inline {ft} predict(const std::array<{ft}, N>& features) {{",
+                f"inline {rt} predict(const std::array<{ft}, N>& features) {{",
                 "    return predict(features.data(), N);",
                 "}",
                 "",

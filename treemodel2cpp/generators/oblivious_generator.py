@@ -9,7 +9,7 @@ from pathlib import Path
 from loguru import logger
 
 from ..core.generator import BatchPredictConfig, Generator
-from ..core.tree import ObliviousTreeData, TreeData
+from ..core.tree import ObliviousTreeData, TreeData, _fmt_threshold
 
 
 @dataclass(frozen=True)
@@ -130,6 +130,7 @@ class ObliviousGenerator(Generator):
         max_k: int = 20,
         base_score: float = 0.0,
         use_strict_lt: bool = False,
+        accum_double: bool = False,
     ) -> None:
         self.namespace = namespace
         self.float_type = float_type
@@ -137,6 +138,10 @@ class ObliviousGenerator(Generator):
         self.max_k = max_k
         self.base_score = base_score
         self.use_strict_lt = use_strict_lt
+        # Leaf values remain float_type in storage; prediction accumulation can
+        # use double to remove float32 summation drift (S6).
+        self.accum_double = accum_double
+        self.predict_type = "double" if accum_double else float_type
 
     def generate(self, trees: list[TreeData], output_path: Path) -> None:
         content = self._build_header(trees)
@@ -222,7 +227,10 @@ class ObliviousGenerator(Generator):
         total_lv = n_trees * n_leaves
 
         fi_str = ", ".join(str(v) for v in data.feature_ids)
-        th_str = ", ".join(self._ff(v) for v in data.thresholds)
+        th_str = ", ".join(
+            _fmt_threshold(v, self.use_strict_lt, self.float_type)
+            for v in data.thresholds
+        )
         lv_str = ", ".join(self._ff(v) for v in data.leaf_values)
 
         return [
@@ -261,12 +269,13 @@ class ObliviousGenerator(Generator):
     def _generate_predict_vector_overload(self) -> str:
         """生成 predict(vector) 重载."""
         ft = self.float_type
+        rt = self.predict_type
         return "\n".join(
             [
                 "/**",
                 " * Single sample prediction (vector overload).",
                 " */",
-                f"inline {ft} predict(const std::vector<{ft}>& features) {{",
+                f"inline {rt} predict(const std::vector<{ft}>& features) {{",
                 "    return predict(features.data(), features.size());",
                 "}",
             ]
@@ -275,13 +284,14 @@ class ObliviousGenerator(Generator):
     def _generate_predict_array_overload(self) -> str:
         """生成 predict(array) 重载."""
         ft = self.float_type
+        rt = self.predict_type
         return "\n".join(
             [
                 "/**",
                 " * Single sample prediction (array overload).",
                 " */",
                 "template <size_t N>",
-                f"inline {ft} predict(const std::array<{ft}, N>& features) {{",
+                f"inline {rt} predict(const std::array<{ft}, N>& features) {{",
                 "    return predict(features.data(), N);",
                 "}",
             ]

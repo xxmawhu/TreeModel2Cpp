@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING
 
 from treemodel2cpp.core.ds_tree import DSTreeData, tree_to_ds
 from treemodel2cpp.core.generator import BatchPredictConfig, Generator
-from treemodel2cpp.core.tree import TreeData
+from treemodel2cpp.core.tree import TreeData, _fmt_threshold
 
 if TYPE_CHECKING:
     pass
@@ -52,11 +52,15 @@ class SoaNoPadGenerator(Generator):
         float_type: str = "float",
         base_score: float = 0.0,
         use_strict_lt: bool = False,
+        accum_double: bool = False,
     ):
         self.namespace = namespace or "ml"
         self.float_type = float_type
         self.base_score = base_score
         self.use_strict_lt = use_strict_lt
+        # Leaf storage stays float_type; only summation uses double.
+        self.accum_double = accum_double
+        self.predict_type = "double" if accum_double else float_type
 
     def generate(self, trees: list[TreeData], output_path: Path) -> None:
         ds_trees = [tree_to_ds(t) for t in trees]
@@ -87,6 +91,7 @@ class SoaNoPadGenerator(Generator):
         fi_type: str,
     ) -> list[str]:
         ft = self.float_type
+        rt = self.predict_type
         sfx = "f" if ft == "float" else ""
         simd_pred = "_CMP_GE_OS" if self.use_strict_lt else "_CMP_GT_OS"
         # d>0 标量尾部的 gr 语义是「是否走向右子树」：
@@ -142,7 +147,9 @@ class SoaNoPadGenerator(Generator):
 
             lines.append(f"alignas(64) static const {ft} th_d{d}[{total_nodes}] = {{")
             for i in range(0, len(th_d), 10):
-                chunk = ", ".join(_ff(v) for v in th_d[i : i + 10])
+                chunk = ", ".join(
+                    _fmt_threshold(v, self.use_strict_lt, ft) for v in th_d[i : i + 10]
+                )
                 lines.append(f"    {chunk},")
             lines.append("};")
             lines.append("")
@@ -172,7 +179,7 @@ class SoaNoPadGenerator(Generator):
         )
         lines.append(" * Requires -mavx2 compile flag.")
         lines.append(" */")
-        lines.append(f"inline {ft} predict(const {ft}* fv, size_t n_features) {{")
+        lines.append(f"inline {rt} predict(const {ft}* fv, size_t n_features) {{")
         lines.append("    (void)n_features;")
         lines.append(f"    alignas(32) int32_t nodes[{n_trees}];")
         lines.append("")
@@ -270,21 +277,28 @@ class SoaNoPadGenerator(Generator):
 
         # Leaf sum — scalar (compiler-friendly, good with -Ofast)
         init_val = _ff(self.base_score) if self.base_score != 0.0 else f"0.0{sfx}"
-        lines.append(f"    {ft} sum = {init_val};")
+        if self.accum_double:
+            init_val = f"static_cast<double>({init_val})"
+        lines.append(f"    {rt} sum = {init_val};")
         lines.append("    for (int t = 0; t < N_TREES; t++)")
-        lines.append("        sum += lv[t*N_LEAVES + nodes[t] - (N_LEAVES - 1)];")
+        if self.accum_double:
+            lines.append(
+                "        sum += static_cast<double>(lv[t*N_LEAVES + nodes[t] - (N_LEAVES - 1)]);"
+            )
+        else:
+            lines.append("        sum += lv[t*N_LEAVES + nodes[t] - (N_LEAVES - 1)];")
         lines.append("    return sum;")
         lines.append("}")
         lines.append("")
 
         # Overloads
-        lines.append(f"inline {ft} predict(const std::vector<{ft}>& fv) {{")
+        lines.append(f"inline {rt} predict(const std::vector<{ft}>& fv) {{")
         lines.append("    return predict(fv.data(), fv.size());")
         lines.append("}")
         lines.append("")
 
         lines.append("template <size_t N>")
-        lines.append(f"inline {ft} predict(const std::array<{ft}, N>& fv) {{")
+        lines.append(f"inline {rt} predict(const std::array<{ft}, N>& fv) {{")
         lines.append("    return predict(fv.data(), N);")
         lines.append("}")
         lines.append("")

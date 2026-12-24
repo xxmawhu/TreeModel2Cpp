@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import math
 import re
+import struct
 from typing import TYPE_CHECKING, Any
 
 from loguru import logger
@@ -11,6 +13,17 @@ from .tree import TreeData
 
 if TYPE_CHECKING:
     pass
+
+
+def _to_float32(value: float) -> float:
+    """Snap a model split threshold to its IEEE-754 float32 value.
+
+    XGBoost and CatBoost train and compare in float32; their text/JSON dumps
+    print decimal approximations of the float32 threshold. Snapping here keeps
+    generated C++ comparisons identical to the library even when the decimal
+    dump rounds past the exact float32 value.
+    """
+    return struct.unpack("!f", struct.pack("!f", float(value)))[0]
 
 
 class ModelParser:
@@ -119,6 +132,30 @@ class ModelParser:
             raise ValueError(f"Unsupported XGBoost base_score: {raw_value!r}")
         return float(value)
 
+    @staticmethod
+    def _xgboost_base_score_to_margin(base_score: float, objective: str) -> float:
+        """Convert XGBoost config base_score (prediction space) to margin space.
+
+        XGBoost stores base_score in the objective's prediction space and
+        boosts trees in margin space: logistic objectives use logit, log-link
+        objectives use log. Generated predictors add tree leaves to the margin
+        base score, so the transform must be applied here.
+        """
+        if objective in ("binary:logistic", "reg:logistic"):
+            if not 0.0 < base_score < 1.0:
+                raise ValueError(
+                    f"XGBoost {objective} base_score must be in (0, 1), "
+                    f"got {base_score}"
+                )
+            return math.log(base_score / (1.0 - base_score))
+        if objective in ("count:poisson", "reg:gamma", "reg:tweedie"):
+            if base_score <= 0.0:
+                raise ValueError(
+                    f"XGBoost {objective} base_score must be positive, got {base_score}"
+                )
+            return math.log(base_score)
+        return base_score
+
     @logger.catch(reraise=True)
     def _parse_xgboost(self, booster: Any) -> list[TreeData]:
         """Parse XGBoost Booster, with fallback for old versions (< 1.0).
@@ -142,8 +179,17 @@ class ModelParser:
             base_score_raw = config["learner"]["learner_model_param"].get(
                 "base_score", "0"
             )
-            self.base_score = self._parse_xgboost_base_score(base_score_raw)
-            logger.info(f"XGBoost base_score = {self.base_score}")
+            objective = config["learner"].get("objective", {}).get("name", "")
+            parsed_base_score = self._parse_xgboost_base_score(base_score_raw)
+            self.base_score = self._xgboost_base_score_to_margin(
+                parsed_base_score, objective
+            )
+            logger.info(
+                "XGBoost base_score = {} (objective={}, raw={})",
+                self.base_score,
+                objective,
+                parsed_base_score,
+            )
         except (AttributeError, TypeError) as e:
             logger.debug(f"save_config() not available (XGBoost < 1.0?): {e}")
             # XGBoost < 1.0 defaults base_score to 0.5 (for all objectives)
@@ -217,7 +263,7 @@ class ModelParser:
                 node_map[node_id] = {
                     "is_leaf": False,
                     "split": int(m.group(2)),
-                    "threshold": float(m.group(3)),
+                    "threshold": _to_float32(float(m.group(3))),
                     "yes": int(m.group(4)),
                     "no": int(m.group(5)),
                 }
@@ -375,7 +421,7 @@ class ModelParser:
                             if isinstance(node["split"], int)
                             else int(node["split"].replace("f", ""))
                         ),
-                        "threshold": node["split_condition"],
+                        "threshold": _to_float32(node["split_condition"]),
                         "left_child_orig": left_orig,
                         "right_child_orig": right_orig,
                     }
@@ -534,7 +580,7 @@ class ModelParser:
                 split.get("split_feature_index", 0),
             )
             level_feat.append(feat_idx)
-            level_th.append(split.get("border", 0.0))
+            level_th.append(_to_float32(split.get("border", 0.0)))
 
         # Fill internal nodes: node at heap index i has depth = floor(log2(i+1))
         # Nodes at depth d: indices [2^d - 1, 2^(d+1) - 2]

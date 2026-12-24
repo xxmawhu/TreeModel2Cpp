@@ -439,7 +439,7 @@ class TestXGBoostTextDump:
         from treemodel2cpp.core.parser import ModelParser
 
         tree = ModelParser._parse_xgboost_text_tree(tree_text)
-        assert tree.threshold == [-0.714]
+        assert tree.threshold == [float(np.float32(-0.714))]
         assert tree.leaf_value == [-1.36, 0.62]
 
     def test_parse_text_tree_single_leaf(self) -> None:

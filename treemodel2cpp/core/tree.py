@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import struct
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -13,8 +14,56 @@ def _cmp_op(use_strict_lt: bool) -> str:
     return "<" if use_strict_lt else "<="
 
 
+def _next_float32(v: float, *, up: bool) -> float:
+    bits = struct.unpack("!I", struct.pack("!f", v))[0]
+    if v == 0.0:
+        nxt = 0x00000001 if up else 0x80000001
+        return struct.unpack("!f", struct.pack("!I", nxt))[0]
+    if v > 0.0:
+        bits = bits + 1 if up else bits - 1
+    else:
+        bits = bits - 1 if up else bits + 1
+    return struct.unpack("!f", struct.pack("!I", bits))[0]
+
+
+def _float32_threshold(v: float, use_strict_lt: bool) -> float:
+    """Return float32 threshold with identical split results for float32 inputs.
+
+    Generated headers take ``const float*`` features. Comparing a float32 value
+    against a float64 model threshold (stored in float32 data arrays or emitted
+    as an ``f`` literal) rounds the threshold and can move a float32 feature
+    value across the boundary (observed for LightGBM thresholds such as
+    64.92500000000003 where the feature value 64.925 is representable).
+    For ``fv <= th`` (LightGBM) the largest float32 <= th is equivalent; for
+    ``fv < th`` the smallest float32 >= th is equivalent.
+    """
+    nearest = struct.unpack("!f", struct.pack("!f", v))[0]
+    if use_strict_lt:
+        return nearest if nearest >= v else _next_float32(nearest, up=True)
+    return nearest if nearest <= v else _next_float32(nearest, up=False)
+
+
 def _fmt_float(v: float, suffix: str) -> str:
     s = f"{v:.8g}"
+    if (
+        "." not in s
+        and "e" not in s
+        and "E" not in s
+        and "inf" not in s
+        and "nan" not in s
+    ):
+        s += ".0"
+    return f"{s}{suffix}"
+
+
+def _fmt_threshold(v: float, use_strict_lt: bool, float_type: str) -> str:
+    """Format a split threshold preserving exact model semantics."""
+    if float_type == "double":
+        s = f"{v:.17g}"
+        suffix = ""
+    else:
+        s = f"{_float32_threshold(v, use_strict_lt):.9g}"
+        suffix = "f"
     if (
         "." not in s
         and "e" not in s
@@ -141,7 +190,7 @@ class TreeData:
 
         feat = int(self.split_feature[node_id])
         fv = f"{array_name}[{feat}]"
-        th = _fmt_float(self.threshold[node_id], suffix)
+        th = _fmt_threshold(self.threshold[node_id], self.use_strict_lt, float_type)
         left = self.get_branch_free_expression(
             self.left_child[node_id], array_name, float_type
         )
@@ -168,7 +217,7 @@ class TreeData:
 
         feat = int(self.split_feature[node_id])
         fv = f"{array_name}[{feat}]"
-        th = _fmt_float(self.threshold[node_id], suffix)
+        th = _fmt_threshold(self.threshold[node_id], self.use_strict_lt, float_type)
         left = self.get_if_else_expression(
             self.left_child[node_id], array_name, float_type, indent + 1
         )
@@ -249,7 +298,7 @@ class TreeData:
         bool_decls: list[str] = []
         for i in range(self.num_leaves - 1):
             feat = int(self.split_feature[i])
-            th = _fmt_float(self.threshold[i], suffix)
+            th = _fmt_threshold(self.threshold[i], self.use_strict_lt, float_type)
             fv = f"{array_name}[{feat}]"
             bool_decls.append(
                 f"    bool n{i} = {fv} {_cmp_op(self.use_strict_lt)} {th};"

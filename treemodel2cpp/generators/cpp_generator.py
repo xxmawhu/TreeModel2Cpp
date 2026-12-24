@@ -31,12 +31,14 @@ class CPPGenerator(Generator):
         method: MethodType = "if_else",
         group_size: int | None = None,
         base_score: float = 0.0,
+        accum_double: bool = False,
     ):
         self.namespace = namespace
         self.float_type = float_type
         self.method = method
         self.group_size = group_size
         self.base_score = base_score
+        self.accum_double = accum_double
         self.suffix = "f" if float_type == "float" else ""
         self.opt_level = "O3" if method == "if_else" else "Os"
 
@@ -160,13 +162,19 @@ class CPPGenerator(Generator):
 
         tree_exprs_str = "\n".join(tree_exprs)
 
+        ret_type = "double" if self.accum_double else "T"
+        acc_init = (
+            f"static_cast<double>(0.0{suffix})"
+            if self.accum_double
+            else f"static_cast<T>(0.0{suffix})"
+        )
         return "\n".join(
             [
                 "template <typename T>",
                 f'__attribute__((optimize("{opt}")))',
-                f"inline T predict_by_group_{group_idx}(const T* fv) {{",
+                f"inline {ret_type} predict_by_group_{group_idx}(const T* fv) {{",
                 "    (void)fv;",
-                f"    T pv = static_cast<T>(0.0{suffix});",
+                f"    {ret_type} pv = {acc_init};",
                 tree_exprs_str,
                 "    return pv;",
                 "}",
@@ -238,6 +246,12 @@ class CPPGenerator(Generator):
             else f"0.0{suffix}"
         )
 
+        ret_type = "double" if self.accum_double else "T"
+        acc_init = (
+            f"static_cast<double>({init_val})"
+            if self.accum_double
+            else f"static_cast<T>({init_val})"
+        )
         return "\n".join(
             [
                 "/**",
@@ -250,9 +264,9 @@ class CPPGenerator(Generator):
                 " */",
                 "template <typename T>",
                 f'__attribute__((optimize("{opt}")))',
-                "inline T predict(const T* features, size_t n_features) {",
+                f"inline {ret_type} predict(const T* features, size_t n_features) {{",
                 "    (void)n_features;",
-                f"    T pv = static_cast<T>({init_val});",
+                f"    {ret_type} pv = {acc_init};",
                 tree_calls_str,
                 "    return pv;",
                 "}",
@@ -262,7 +276,7 @@ class CPPGenerator(Generator):
                 " */",
                 "template <typename T>",
                 f'__attribute__((optimize("{opt}")))',
-                "inline T predict(const std::vector<T>& features) {",
+                f"inline {ret_type} predict(const std::vector<T>& features) {{",
                 "    return predict(features.data(), features.size());",
                 "}",
                 "",
@@ -271,7 +285,7 @@ class CPPGenerator(Generator):
                 " */",
                 "template <typename T, size_t N>",
                 f'__attribute__((optimize("{opt}")))',
-                "inline T predict(const std::array<T, N>& features) {",
+                f"inline {ret_type} predict(const std::array<T, N>& features) {{",
                 "    return predict(features.data(), N);",
                 "}",
             ]

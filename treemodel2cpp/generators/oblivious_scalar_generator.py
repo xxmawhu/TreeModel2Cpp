@@ -29,6 +29,7 @@ class ObliviousScalarGenerator(ObliviousGenerator):
         max_k: int = 20,
         base_score: float = 0.0,
         use_strict_lt: bool = False,
+        accum_double: bool = False,
     ) -> None:
         super().__init__(
             namespace=namespace,
@@ -36,12 +37,16 @@ class ObliviousScalarGenerator(ObliviousGenerator):
             max_k=max_k,
             base_score=base_score,
             use_strict_lt=use_strict_lt,
+            accum_double=accum_double,
         )
 
     def _generate_predict_function(self, data: ObliviousForestData) -> str:
         ft = self.float_type
+        rt = self.predict_type
         sfx = self.suffix
         init_val = f"{self.base_score}{sfx}" if self.base_score != 0.0 else f"0.0{sfx}"
+        if self.accum_double:
+            init_val = f"static_cast<double>({init_val})"
 
         # LightGBM (<=): bit=1 when fv > th → ">"
         # XGBoost (<):  bit=1 when fv >= th → ">="
@@ -53,14 +58,16 @@ class ObliviousScalarGenerator(ObliviousGenerator):
                 " * Single sample prediction (oblivious scalar LUT lookup).",
                 " * Thread-safe.",
                 " */",
-                f"inline {ft} predict(const {ft}* features, size_t n_features) {{",
+                f"inline {rt} predict(const {ft}* features, size_t n_features) {{",
                 "    (void)n_features;",
-                f"    {ft} sum = static_cast<{ft}>({init_val});",
+                f"    {rt} sum = {init_val};",
                 "    for (int t = 0; t < N_TREES; t++) {",
                 "        int idx = 0;",
                 "        for (int d = 0; d < DEPTH; d++)",
                 f"            idx |= (features[fi[t * DEPTH + d]] {cmp_op} th[t * DEPTH + d]) << d;",
-                "        sum += lv[t * N_LEAVES + idx];",
+                f"        sum += static_cast<{rt}>(lv[t * N_LEAVES + idx]);"
+                if self.accum_double
+                else "        sum += lv[t * N_LEAVES + idx];",
                 "    }",
                 "    return sum;",
                 "}",

@@ -20,6 +20,7 @@ import numpy as np  # noqa: E402
 import xgboost as xgb  # noqa: E402
 
 import treemodel2cpp  # noqa: E402
+from treemodel2cpp.types import MethodType  # noqa: E402
 
 XGBOOST_SUPPORTED = Version(xgb.__version__) >= Version("2.0.0")
 xgb_requires_v2 = pytest.mark.skipif(
@@ -122,7 +123,8 @@ def test_xgboost_prediction_consistency() -> None:
 
     xgb_preds = model.predict(dtrain)
 
-    for method in ["if_else", "branch_free"]:
+    methods: list[MethodType] = ["if_else", "branch_free"]
+    for method in methods:
         with tempfile.NamedTemporaryFile(suffix=".hpp", delete=False) as f:
             path = Path(f.name)
 
