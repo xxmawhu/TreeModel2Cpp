@@ -1,0 +1,46 @@
+# Runtime state (never tracked)
+issues/
+plan/
+memory/*
+!memory/.gitkeep
+data/
+end_task/
+tmp-issues/
+notion-docs/
+/log/
+/.var/
+/tests/.tmp-pytest/
+/AGENTS.md
+
+# Python build and cache artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+build/
+dist/
+*.egg
+.eggs/
+wheels/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.tox/
+.nox/
+.venv/
+venv/
+env/
+
+# Project-specific generated artifacts
+*.out
+*.so
+*.o
+bench_*
+debug_*
+model_*.hpp
+bdt2cpp.zip
+.sync_snapshots/
+temporary/
+/catboost_info/

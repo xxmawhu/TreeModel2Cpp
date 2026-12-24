@@ -1,0 +1,79 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "treemodel2cpp"
+version = "0.2.0"
+description = "Convert LightGBM, XGBoost and CatBoost tree models into standalone C/C++ inference code and shared libraries"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "xxmawhu" }]
+requires-python = ">=3.10"
+dependencies = [
+    "loguru>=0.7",
+    "numpy>=1.24",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: C++",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Software Development :: Code Generators",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0",
+    "ruff>=0.1",
+    "mypy>=1.0",
+]
+models = [
+    "lightgbm>=4.0",
+    "xgboost>=2.0",
+    "catboost>=1.2",
+]
+
+[project.urls]
+Homepage = "https://github.com/xxmawhu/TreeModel2Cpp"
+Repository = "https://github.com/xxmawhu/TreeModel2Cpp"
+
+[project.scripts]
+treemodel2cpp = "model2so:main"
+bdt2cpp = "model2so:main"
+
+[tool.setuptools]
+py-modules = ["model2so"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["bdt2cpp*", "treemodel2cpp*"]
+exclude = ["tests*", "demo*", "tools*", "docs*", "data*", "log*", "*.egg-info*"]
+
+[tool.ruff]
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+check_untyped_defs = false
+warn_unused_ignores = false
+files = ["bdt2cpp", "treemodel2cpp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--basetemp=tests/.tmp-pytest"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["E402"]
+"demo/*" = ["E402"]

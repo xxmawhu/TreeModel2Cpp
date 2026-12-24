@@ -1,0 +1,55 @@
+# 项目门禁配置（Python dev）。
+# 全部 hook 由 pre-commit 框架管理，禁止手写 .git/hooks/*。
+# 工具走平台解释器绝对路径：hook 以非交互最小 PATH 调用，~/.local/bin 不在其中。
+repos:
+  - repo: local
+    hooks:
+      - id: ruff
+        name: ruff
+        entry: /opt/miniconda3/bin/python3 -m ruff check --fix --exit-non-zero-on-fix
+        language: system
+        types: [python]
+        stages: [pre-commit]
+      - id: ruff-format
+        name: ruff-format
+        entry: /opt/miniconda3/bin/python3 -m ruff format
+        language: system
+        types: [python]
+        stages: [pre-commit]
+      - id: mypy
+        name: mypy
+        entry: /opt/miniconda3/bin/python3 -m mypy --ignore-missing-imports --no-error-summary bdt2cpp treemodel2cpp
+        language: system
+        types: [python]
+        pass_filenames: false
+        stages: [pre-commit]
+      - id: shellcheck
+        name: shellcheck
+        entry: /opt/miniconda3/bin/shellcheck --severity=warning
+        language: system
+        types: [shell]
+        stages: [pre-commit]
+      - id: shfmt
+        name: shfmt
+        entry: /usr/bin/shfmt -i 4 -w
+        language: system
+        types: [shell]
+        stages: [pre-commit]
+      # commit 阶段业务门禁：lint（ruff/mypy/shellcheck/shfmt）+ 单元测试两阶段。
+      # 首行调用 setup-pre-commit.sh 保持 hook 注册状态与本脚本同源。
+      - id: commit-gate
+        name: commit gate (lint + unit tests)
+        entry: bash scripts/commit-hook.sh
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-commit]
+      # git pull/merge 后同步安装。post-merge 不接收文件列表，必须 always_run: true，
+      # 否则 pre-commit 输出 `(no files to check) Skipped` 静默跳过。
+      - id: post-merge-install
+        name: post-merge install
+        entry: bash scripts/post-merge-hook.sh
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [post-merge]
