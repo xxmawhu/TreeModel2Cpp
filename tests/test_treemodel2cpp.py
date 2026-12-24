@@ -203,7 +203,8 @@ class TestGenHeader:
 
             content = output_path.read_text()
             assert "namespace test {" in content
-            assert "template <typename T>" in content
+            assert "inline float predict(" in content
+            assert "predict_batch" in content
         finally:
             output_path.unlink(missing_ok=True)
 
@@ -242,7 +243,8 @@ class TestGenHeader:
             gen_header(model, save_path=output_path, float_type="double")
 
             content = output_path.read_text()
-            assert "template <typename T>" in content
+            assert "inline double predict(" in content
+            assert "inline float predict(" not in content
         finally:
             output_path.unlink(missing_ok=True)
 

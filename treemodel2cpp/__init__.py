@@ -5,13 +5,20 @@ from typing import Any
 
 from loguru import logger
 
-from .auto_method import get_compile_hints, get_model_stats, select_method
+from .auto_method import (
+    analyze_auto_selection,
+    get_compile_hints,
+    get_model_stats,
+    select_method,
+)
+from .core.auto_plan import AutoPlan
 from .core.generator import Generator
 from .core.model_utils import ModelType, detect_model_type, get_n_features
 from .core.parser import ModelParser
 from .core.tree import ObliviousTreeData, TreeData
 from .generators.c_generator import CGenerator
 from .generators.cpp_generator import CPPGenerator
+from .generators.oblivious_hybrid_generator import ObliviousHybridGenerator
 from .generators.oblivious_scalar_generator import ObliviousScalarGenerator
 from .generators.oblivious_simd_generator import ObliviousSimdGenerator
 from .generators.soa_nopad_generator import SoaNoPadGenerator
@@ -23,6 +30,8 @@ __all__ = [
     "get_model_stats",
     "get_oblivious_k_values",
     "select_method",
+    "analyze_auto_selection",
+    "AutoPlan",
     "get_compile_hints",
     "TreeData",
     "ObliviousTreeData",
@@ -32,6 +41,7 @@ __all__ = [
     "CGenerator",
     "ObliviousScalarGenerator",
     "ObliviousSimdGenerator",
+    "ObliviousHybridGenerator",
     "SoaNoPadGenerator",
     "MethodType",
     "FloatType",
@@ -46,6 +56,7 @@ SUPPORTED_METHODS = (
     "if_else",
     "oblivious_scalar",
     "oblivious_simd",
+    "oblivious_hybrid",
 )
 SUPPORTED_FLOAT_TYPES = ("float", "double")
 
@@ -122,7 +133,8 @@ def _validate_method(method: str) -> None:
             f"  - 'branch_free': Ternary operators (best for small models)\n"
             f"  - 'if_else': Conditionals (simple, exact)\n"
             f"  - 'oblivious_scalar': LUT lookup (for symmetric trees)\n"
-            f"  - 'oblivious_simd': AVX2 8-tree parallel (for symmetric trees)"
+            f"  - 'oblivious_simd': AVX2 8-tree parallel (for symmetric trees)\n"
+            f"  - 'oblivious_hybrid': per-tree LUT groups + traversal remainder"
         )
 
 
@@ -233,8 +245,13 @@ def gen_header(
             - "if_else": Conditionals (simple, exact)
             - "oblivious_scalar": LUT lookup (for CatBoost/symmetric trees)
             - "oblivious_simd": AVX2 8-tree parallel (for CatBoost)
+            - "oblivious_hybrid": per-tree LUT groups + traversal remainder
 
-            Note: "auto" selects "soa" for depth>=3 and n_trees>=500,
+            Note: "auto" applies computable oblivious LUT criteria
+            (per-tree k<=20, cumulative sum(2^k_t * 4) within memory budget,
+            AVX2 detection with float32 SIMD only, per-tree mixed representation
+            via oblivious_hybrid), then SoA guardrails (depth<=12,
+            fill_rate>=0.5, estimated read-only bytes within budget),
             otherwise "branch_free".
         group_size: Number of trees per function (None=auto, 0=no grouping, 1-100=explicit)
 
@@ -264,8 +281,13 @@ def gen_header(
     # Handle auto method selection
     resolved_method: str = method
     if resolved_method == "auto":
-        resolved_method = select_method(model)
+        resolved_method = select_method(model, float_type=float_type)
         logger.info(f"Auto-selected method: {resolved_method}")
+    if resolved_method == "oblivious_simd" and float_type != "float":
+        raise ValueError(
+            "method='oblivious_simd' requires float_type='float' "
+            "(AVX2 gather uses 32-bit lanes); use 'oblivious_scalar' or 'auto'"
+        )
 
     parser = ModelParser()
     trees = parser.parse(model)
@@ -296,6 +318,13 @@ def gen_header(
         )
     elif resolved_method == "oblivious_simd":
         generator = ObliviousSimdGenerator(
+            namespace=namespace,
+            float_type=float_type,
+            base_score=base_score,
+            use_strict_lt=use_strict_lt,
+        )
+    elif resolved_method == "oblivious_hybrid":
+        generator = ObliviousHybridGenerator(
             namespace=namespace,
             float_type=float_type,
             base_score=base_score,
@@ -339,11 +368,9 @@ def get_oblivious_k_values(model: Any) -> list[int]:
 
     Example:
         >>> k_values = treemodel2cpp.get_oblivious_k_values(model)
-        >>> max_k = max(k_values)
-        >>> if max_k > 20:
-        >>>     print(f"Max k={max_k}, oblivious methods not feasible")
-        >>> else:
-        >>>     treemodel2cpp.gen_header(model, save_path="model.hpp", method="oblivious_scalar")
+        >>> plan = treemodel2cpp.analyze_auto_selection(model)
+        >>> print(plan.k_histogram, plan.k_cumulative[12], plan.method)
+        >>> treemodel2cpp.gen_header(model, save_path="model.hpp", method="auto")
     """
     _validate_model(model)
 
@@ -382,7 +409,7 @@ def build_so(
         save_path: Output .so file path (default: "model.so")
         method: Implementation method. Default: "auto" (auto-select optimal).
                 Supported: "auto", "soa", "branch_free", "if_else",
-                "oblivious_scalar", "oblivious_simd"
+                "oblivious_scalar", "oblivious_simd", "oblivious_hybrid"
         float_type: "float" or "double" (default: "float")
         extra_flags: Additional compiler flags (optional)
         compiler: Path to g++ executable (default: "g++")
@@ -403,6 +430,9 @@ def build_so(
         >>> model = lgb.train(params, train_data, num_boost_round=100)
         >>> # Auto method selection (recommended)
         >>> so_path = treemodel2cpp.build_so(model, save_path="model.so", method="auto")
+        >>> # Explicit per-tree hybrid representation
+        >>> so_path = treemodel2cpp.build_so(model, save_path="model.so",
+        ...                                  method="oblivious_hybrid")
         >>> # Explicit method
         >>> so_path = treemodel2cpp.build_so(model, save_path="model.so", method="soa")
     """
@@ -410,17 +440,28 @@ def build_so(
     import tempfile
 
     _validate_model(model)
-
-    # Handle auto method selection before validation
-    resolved_method: str = method
-    if resolved_method == "auto":
-        resolved_method = select_method(model)
-        logger.info(f"Auto-selected method for build_so: {resolved_method}")
-
-    _validate_method(resolved_method)
+    _validate_method(method)
     _validate_float_type(float_type)
 
-    supported_for_so = ("soa", "branch_free")
+    # Resolve auto after validating explicit inputs.
+    resolved_method: str = method
+    if resolved_method == "auto":
+        resolved_method = select_method(model, float_type=float_type)
+        logger.info(f"Auto-selected method for build_so: {resolved_method}")
+    if resolved_method == "oblivious_simd" and float_type != "float":
+        raise ValueError(
+            "method='oblivious_simd' requires float_type='float' "
+            "(AVX2 gather uses 32-bit lanes); use 'oblivious_scalar' or 'auto'"
+        )
+
+    supported_for_so = (
+        "soa",
+        "branch_free",
+        "if_else",
+        "oblivious_scalar",
+        "oblivious_simd",
+        "oblivious_hybrid",
+    )
     if resolved_method not in supported_for_so:
         logger.warning(
             f"build_so() optimized for {supported_for_so}. "
@@ -596,6 +637,21 @@ def _get_compile_flag_candidates(
             ["-Os", "-march=x86-64-v3", "-fno-omit-frame-pointer"],
             ["-Os", "-msse4.2", "-fno-omit-frame-pointer"],
             ["-Os", "-fno-omit-frame-pointer"],
+        ]
+    elif method in ("oblivious_simd", "oblivious_hybrid"):
+        opt_levels = [
+            ["-O3", "-march=native", "-mavx2"],
+            ["-O3", "-march=x86-64-v3"],
+            ["-O3", "-march=native"],
+            ["-O3", "-msse4.2"],
+            ["-O3"],
+        ]
+    elif method == "oblivious_scalar":
+        opt_levels = [
+            ["-O3", "-march=native"],
+            ["-O3", "-march=x86-64-v3"],
+            ["-O3", "-msse4.2"],
+            ["-O3"],
         ]
     else:
         opt_levels = [

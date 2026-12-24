@@ -116,12 +116,15 @@ int main() {
 
 ## 方法选择
 
-| 模型规模 | 推荐方法 | 延迟 | 编译选项 |
-|---------|---------|------|---------|
-| **50-500 树** | `branch_free` | 12 ns/tree | `-Os` |
-| **≥500 树** | `soa` | 5.12 ns/tree | `-O3 -march=native` (需 AVX2) |
+`method="auto"`（默认）按可计算判据选择：
 
-`soa` 限制: `max_depth ≤ 12`
+1. **oblivious LUT**：每棵树计算 k = 唯一 `(feature, threshold)` 对数；仅考虑 k ≤ 20。预算默认 256 KiB。从 `k_cap=12` 向下扫描累积 LUT 字节 `Σ2^k_t×4`（float32），取满足预算的最大 cap：
+   - 全部树 k ≤ cap：AVX2 且 float32 → `oblivious_simd`，否则 `oblivious_scalar`
+   - 仅部分树满足：`oblivious_hybrid`（k ≤ cap 按 k 分组生成 LUT，其余树用 `branch_free` 遍历）
+2. **SoA 护栏**：`max_depth ≤ 12`、填充率 `总叶数/(树数×2^max_depth) ≥ 0.5`、预估只读字节 ≤ 预算 → `soa`
+3. 否则 `branch_free`
+
+调用 `treemodel2cpp.analyze_auto_selection(model)` 可读取 `k_histogram`、`k_cumulative`、`k_cap`、`lut_memory_bytes`、`fill_rate`、`estimated_soa_bytes` 与选型 `reason`。
 
 ## 使用头文件 (C++)
 
@@ -133,10 +136,11 @@ import treemodel2cpp
 
 model = lgb.train(params, train_data, num_boost_round=100)
 
-# soa (≥500树，5.12 ns/tree，需 AVX2)
-treemodel2cpp.gen_header(model, save_path="model.hpp", method="soa", namespace="ml")
+# auto（默认，按 k 直方图/累积 LUT 字节预算与 SoA 护栏选型）
+treemodel2cpp.gen_header(model, save_path="model.hpp", namespace="ml")
 
-# branch_free (50-500树，12 ns/tree)
+# 显式指定方法
+treemodel2cpp.gen_header(model, save_path="model.hpp", method="oblivious_hybrid", namespace="ml")
 treemodel2cpp.gen_header(model, save_path="model.hpp", method="branch_free", namespace="ml")
 ```
 
@@ -275,7 +279,7 @@ python3 model2so.py --modelpath MODEL --savepath OUTPUT.so [OPTIONS]
   --savepath PATH      输出 .so 路径
 
 可选:
-  --method METHOD      实现方法: soa (默认), branch_free
+  --method METHOD      实现方法: auto (默认), soa, branch_free, oblivious_* 等
   --compiler PATH      g++ 路径 (默认: g++)
   --std STANDARD       C++ 标准: c++14, c++17, c++20, c++23 (默认: 自动检测最高)
   --float_type TYPE    浮点类型: float (默认), double
@@ -292,7 +296,7 @@ python3 model2so.py --modelpath MODEL --savepath OUTPUT.so [OPTIONS]
 treemodel2cpp.build_so(
     model,                  # 模型对象
     save_path="model.so",   # 输出 .so 路径
-    method="soa",           # "soa" 或 "branch_free"
+    method="auto",          # auto/soa/branch_free/oblivious_scalar/oblivious_simd/oblivious_hybrid
     float_type="float",     # "float" 或 "double"
     compiler="g++",         # g++ 路径
     std=None,               # C++ 标准 (None=自动检测)
@@ -309,7 +313,7 @@ treemodel2cpp.gen_header(
     namespace=None,         # C++ 命名空间
     cstyle=False,           # True 生成 C 代码
     float_type="float",     # "float" 或 "double"
-    method="branch_free",   # "branch_free" 或 "soa"
+    method="auto",          # 同上
     group_size=None,        # branch_free 分组大小 (None=自动)
 )
 ```
@@ -332,6 +336,7 @@ $ ldd model.so
 | `if_else` | 小模型 (≤50树) |
 | `oblivious_scalar` | CatBoost 对称树 |
 | `oblivious_simd` | CatBoost 对称树 + AVX2 (2.15 ns/tree, 最快) |
+| `oblivious_hybrid` | 森林内 k 分布跨度大：低 k 分组 LUT + 高 k `branch_free` 遍历 |
 
 ## 版本兼容性
 

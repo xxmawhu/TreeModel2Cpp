@@ -9,6 +9,7 @@ MethodType = Literal[
     "if_else",
     "oblivious_scalar",
     "oblivious_simd",
+    "oblivious_hybrid",
 ]
 FloatType = Literal["float", "double"]
 

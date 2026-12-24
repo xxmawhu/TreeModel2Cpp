@@ -103,16 +103,21 @@ g++ -std=c++17 -O3 -mavx2 -o main main.cpp
 
 ---
 
+## oblivious_hybrid — 按树混合 LUT + 遍历
+
+**原理**: 对森林中每棵树按 `k = 唯一 (feature, threshold) 对数` 分组；满足 k ≤ k_cap 的树按相同 k 分组生成 LUT（AVX2 + float32 用 SIMD，否则标量），其余树用 `branch_free` 遍历代码。避免把不同 k 的树统一填充到全森林最大 k 造成 LUT 膨胀。
+
+**auto 判据**: k ≤ 20；预算默认 256 KiB；从 `k_cap=12` 向下扫描 `Σ2^k_t×4` 累积曲线直到满足预算；部分树入选时选择 `oblivious_hybrid`。`analyze_auto_selection(model)` 返回 `k_histogram`、`k_cumulative`、`k_cap`、`lut_memory_bytes`、`fill_rate`、`estimated_soa_bytes`。
+
 ## 方法选择决策流程
 
 ```
-选择流程:
-  1. CatBoost 对称树? → oblivious_simd (2.15 ns/tree, 最快)
-  2. 检查 k 值: treemodel2cpp.get_oblivious_k_values(model)
-     max(k) ≤ 12? → oblivious_scalar / oblivious_simd
-  3. 树数量 ≥ 500 + AVX2? → soa (5.12 ns/tree)
-  4. 树数量 50-500? → branch_free (12 ns/tree)
-  5. 树数量 ≤ 50? → if_else (3-12 ns/tree)
+auto 选择流程:
+  1. oblivious LUT 判据（k ≤ 20，Σ2^k_t×4 ≤ 预算，k_cap 从 12 下调）:
+     - 全部树入选: AVX2 且 float32 → oblivious_simd；否则 oblivious_scalar
+     - 部分树入选: oblivious_hybrid
+  2. SoA 护栏: max_depth ≤ 12 且 填充率 ≥ 0.5 且 预估只读字节 ≤ 预算 → soa
+  3. 否则 branch_free
 ```
 
 ## 性能对比

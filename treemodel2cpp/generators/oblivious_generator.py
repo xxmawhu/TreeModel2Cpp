@@ -231,15 +231,18 @@ class ObliviousGenerator(Generator):
             f"static const {ft} lv[{total_lv}] = {{{lv_str}}};",
         ]
 
-    @staticmethod
-    def _ff(v: float) -> str:
+    def _ff(self, v: float) -> str:
         """格式化浮点数为合法 C++ 字面量.
 
         Python 的 f'{0.0:.8g}f' 产生 '0f', 这是无效 C++.
+        float 保留 8 位有效数字并加 f 后缀；double 使用 17 位有效数字
+        且不加 f 后缀，避免静默降精度.
         """
+        suffix = self.suffix
         if v == 0.0:
-            return "0.0f"
-        s = f"{v:.8g}"
+            return f"0.0{suffix}"
+        precision = 8 if self.float_type == "float" else 17
+        s = f"{v:.{precision}g}"
         if (
             "." not in s
             and "e" not in s
@@ -248,7 +251,7 @@ class ObliviousGenerator(Generator):
             and "nan" not in s
         ):
             s += ".0"
-        return f"{s}f"
+        return f"{s}{suffix}"
 
     @abstractmethod
     def _generate_predict_function(self, data: ObliviousForestData) -> str:
