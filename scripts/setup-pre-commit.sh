@@ -24,7 +24,7 @@ fi
 
 LOG_FILE="$REPO_ROOT/log/setup-pre-commit.$(date +%Y%m%d).log"
 CONFIG="$REPO_ROOT/.pre-commit-config.yaml"
-HOOK_TYPES=(pre-commit post-merge)
+HOOK_TYPES=(pre-commit post-merge post-commit)
 mkdir -p "$REPO_ROOT/log"
 
 log() {

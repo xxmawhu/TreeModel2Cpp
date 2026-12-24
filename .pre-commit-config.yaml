@@ -53,3 +53,12 @@ repos:
         pass_filenames: false
         always_run: true
         stages: [post-merge]
+      # commit 后发布产物到平台共享目录 /opt/lib/site-packages（dev+release 职责任务）。
+      # post-commit 不接收文件列表，必须 always_run: true。
+      - id: post-commit-release
+        name: post-commit release to /opt/lib/site-packages
+        entry: bash scripts/post-commit-hook.sh
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [post-commit]
