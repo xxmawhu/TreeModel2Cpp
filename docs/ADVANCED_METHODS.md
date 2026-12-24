@@ -109,15 +109,35 @@ g++ -std=c++17 -O3 -mavx2 -o main main.cpp
 
 **auto 判据**: k ≤ 20；预算默认 256 KiB；从 `k_cap=12` 向下扫描 `Σ2^k_t×4` 累积曲线直到满足预算；部分树入选时选择 `oblivious_hybrid`。`analyze_auto_selection(model)` 返回 `k_histogram`、`k_cumulative`、`k_cap`、`lut_memory_bytes`、`fill_rate`、`estimated_soa_bytes`。
 
+---
+
+## oblivious_hybrid_blend — oblivious_hybrid + 预广播静态 blend
+
+**原理**: 与 `oblivious_hybrid` 相同的按 k 分组 LUT + 遍历结构，但特征供给改为预广播特征向量 + 编译期静态掩码 `_mm256_blendv_ps`，替代 `vgather`/标量装载。AVX2 可用时由 auto 作为额外候选纳入，构建期实测决定是否优于 `oblivious_hybrid`。
+
+## soa_dedup — 层条件去重 + AVX2
+
+**原理**: 对 SoA（按深度组织、8 树 SIMD）森林，把每层内跨树重复的 `(feature, threshold)` 条件合并为共享条件表，用 `cid` 索引；某层全部树只含单一条件时直接广播比较。适用护栏：`max_depth ≤ 12`、float32、AVX2、去重判据 `d1_share ≥ 0.5` 或（填充率 ≥ 0.5 且对称度 ≥ 0.8），且预估去重字节 ≤ 内存预算。
+
+## soa_dedup_blend — soa_dedup + 预广播静态 blend
+
+**原理**: 在 `soa_dedup` 基础上，对可广播层使用预广播特征向量 + 静态掩码 blend 供给特征。CatBoost 与高去重 XGBoost 上可显著降低 `.rodata` 与延迟；是否选用由构建期微基准实测决定。
+
 ## 方法选择决策流程
 
 ```
 auto 选择流程:
-  1. oblivious LUT 判据（k ≤ 20，Σ2^k_t×4 ≤ 预算，k_cap 从 12 下调）:
-     - 全部树入选: AVX2 且 float32 → oblivious_simd；否则 oblivious_scalar
-     - 部分树入选: oblivious_hybrid
+  1. oblivious LUT 判据（k ≤ 20，按 k 分组 LUT 字节 ≤ 预算）:
+     - 同 k 且 padded n_trees×2^max_k×4 ≤ 预算: AVX2 且 float32 → oblivious_simd；否则 oblivious_scalar
+     - k 混合：oblivious_hybrid（按 k 分组不补齐）；AVX2 时增加 oblivious_hybrid_blend
   2. SoA 护栏: max_depth ≤ 12 且 填充率 ≥ 0.5 且 预估只读字节 ≤ 预算 → soa
-  3. 否则 branch_free
+  3. 去重护栏: d1_share ≥ 0.5 或 (填充率 ≥ 0.5 且对称度 ≥ 0.8)，max_depth ≤ 12、float32、AVX2、预估 dedup 字节 ≤ 预算
+     → soa_dedup；AVX2 再加 soa_dedup_blend
+  4. branch_free 恒可用
+  5. 默认 measure=True：在目标机器编译并计时所有可行候选，选最快者
+
+完整优化过程、失败方案、局限性、其他机器复现与结果合并流程见
+[docs/OPTIMIZATION_HISTORY_AND_LIMITS.md](OPTIMIZATION_HISTORY_AND_LIMITS.md)。
 ```
 
 ## 性能对比

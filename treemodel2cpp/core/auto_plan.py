@@ -21,8 +21,11 @@ DESIGN RATIONALE:
 
 EVIDENCE:
     Measured real models (breast_cancer, 2026-12-24):
-    - CatBoost 500 trees depth=6: k histogram {6: 500}, 128,000 B LUT.
-    - XGBoost max_depth=6 500 trees: k in 1..12, 121,648 B LUT.
+    - CatBoost 500 trees depth=6: k histogram {6: 500}, 128,000 B LUT;
+      dedup stats d1_share=1.0, symmetry_score=1.0, est dedup 143,000 B.
+    - XGBoost max_depth=6 500 trees: k in 1..12, 121,648 B LUT; padded SIMD
+      would need 8,192,000 B so mixed-k selects oblivious_hybrid; dedup
+      eligible via d1_share=0.635.
     - LightGBM 437 trees (num_leaves 31/63/127): k in 1..32, k<=12 gives
       310 trees / 66,576 B; remaining trees use traversal.
 
@@ -79,6 +82,11 @@ class AutoPlan:
     simd_enabled: bool
     memory_budget_bytes: int
     reason: str
+    dedup_eligible: bool = False
+    d1_share: float = 0.0
+    symmetry_score: float = 0.0
+    padded_simd_lut_bytes: int = 0
+    estimated_dedup_bytes: int = 0
 
     def cumulative_lut_bytes(self, cap: int) -> tuple[int, int]:
         """Return (tree_count, bytes) for trees with 1 <= k <= cap."""
@@ -140,6 +148,98 @@ def _estimate_soa_bytes(trees: list[Any], max_depth: int, float_bytes: int) -> i
     return (
         total_nodes * fi_bytes + total_nodes * float_bytes + total_leaves * float_bytes
     )
+
+
+def _layer_condition_stats(trees: list[Any]) -> tuple[float, float]:
+    """Compute layer dedup statistics matching the DS-tree generators.
+
+    For each tree and each layer d below the tree's max depth, the generator
+    considers all 2^d heap positions; missing children are padded with the
+    default split condition (feature 0, threshold 0.5).  Returns
+    ``(d1_share, symmetry_score)`` where ``d1_share`` is the fraction of
+    tree-layers with a single distinct condition and ``symmetry_score`` is the
+    mean of ``1 / d_i`` over tree-layers.
+    """
+    total_layers = 0
+    d1_layers = 0
+    sym_sum = 0.0
+    for tree in trees:
+        max_depth = int(tree._compute_max_depth())
+        if max_depth <= 0:
+            continue
+        layer_conds: list[list[tuple[int, float]]] = [[] for _ in range(max_depth)]
+        layer_counts = [0] * max_depth
+
+        def walk(node_id: int, depth: int) -> None:
+            if node_id < 0 or depth >= max_depth:
+                return
+            layer_conds[depth].append(
+                (int(tree.split_feature[node_id]), float(tree.threshold[node_id]))
+            )
+            layer_counts[depth] += 1
+            walk(int(tree.left_child[node_id]), depth + 1)
+            walk(int(tree.right_child[node_id]), depth + 1)
+
+        walk(0, 0)
+        for d in range(max_depth):
+            conds = set(layer_conds[d])
+            if layer_counts[d] < (1 << d):
+                conds.add((0, 0.5))
+            di = len(conds) if conds else 1
+            total_layers += 1
+            if di == 1:
+                d1_layers += 1
+            sym_sum += 1.0 / di
+    if total_layers == 0:
+        return 0.0, 0.0
+    return d1_layers / total_layers, sym_sum / total_layers
+
+
+def _estimate_dedup_bytes(trees: list[Any], max_depth: int, float_bytes: int) -> int:
+    """Estimate read-only bytes of the layer-dedup SoA generator.
+
+    Mirrors ``SoaDedupGenerator`` layout: padded leaf table plus either
+    broadcast condition arrays (all trees single-condition at depth d) or
+    per-tree deduplicated condition tables indexed by ``cid``.  Used as a
+    memory-budget gate for auto candidates.
+    """
+    n_trees = len(trees)
+    max_feat = 0
+    for tree in trees:
+        for fi in tree.split_feature:
+            if int(fi) > max_feat:
+                max_feat = int(fi)
+    fi_bytes = 1 if max_feat <= 255 else (2 if max_feat <= 65535 else 4)
+    total = n_trees * (1 << max_depth) * float_bytes
+    for d in range(max_depth):
+        npt = 1 << d
+        node_base = npt - 1
+        uniq_counts: list[int] = []
+        max_c = 1
+        for tree in trees:
+            conds: list[tuple[int, float]] = []
+            for off in range(npt):
+                ni = node_base + off
+                if ni < len(tree.split_feature):
+                    conds.append(
+                        (int(tree.split_feature[ni]), float(tree.threshold[ni]))
+                    )
+                else:
+                    conds.append((0, 0.0))
+            di = len(set(conds))
+            uniq_counts.append(di)
+            max_c = max(max_c, di)
+        if all(di == 1 for di in uniq_counts):
+            total += n_trees * (fi_bytes + 4)
+        else:
+            cid_bytes = 1 if max_c <= 256 else 2
+            cond_count = sum(uniq_counts)
+            total += (
+                cond_count * (fi_bytes + 4)
+                + (n_trees + 1) * 4
+                + n_trees * npt * cid_bytes
+            )
+    return total
 
 
 def plan_auto_from_trees(
@@ -229,13 +329,38 @@ def plan_auto_from_trees(
             break
 
     traversal_indices = tuple(i for i in range(n_trees) if i not in set(lut_indices))
+    selected_ks = {k_values[i] for i in lut_indices}
+    d1_share, symmetry_score = _layer_condition_stats(trees)
+    # E3 criterion: at least half of tree-layers are single-condition
+    # (d_i == 1), OR the forest is dense and symmetric enough for layer
+    # deduplication to broadcast most layers.
+    dedup_eligible = d1_share >= 0.5 or (
+        fill_rate >= soa_min_fill_rate and symmetry_score >= 0.8
+    )
+    max_hist_k = max(k_values) if k_values else 0
+    padded_simd_lut_bytes = (
+        n_trees * (1 << max_hist_k) * float_bytes if max_hist_k > 0 else 0
+    )
+    est_dedup = _estimate_dedup_bytes(trees, max_depth, float_bytes)
 
     if lut_indices:
-        if not traversal_indices:
+        if not traversal_indices and len(selected_ks) <= 1:
             method = "oblivious_simd" if simd_enabled else "oblivious_scalar"
             reason = (
-                f"all {n_trees} trees k<= {k_cap}, LUT {lut_bytes} B <= "
-                f"budget {budget} B, avx2={avx2}, simd={simd_enabled}"
+                f"all {n_trees} trees k<= {k_cap} (uniform k={next(iter(selected_ks), 0)}), "
+                f"LUT {lut_bytes} B <= budget {budget} B, "
+                f"avx2={avx2}, simd={simd_enabled}"
+            )
+        elif not traversal_indices:
+            # Mixing k values in one ObliviousSimdGenerator forest pads every
+            # tree to max k (actual LUT = n_trees * 2^max_k * float_bytes).
+            # Use per-k LUT groups instead: no padding, LUT bytes stay sum(2^k).
+            method = "oblivious_hybrid"
+            reason = (
+                f"all {n_trees} trees k<= {k_cap} but mixed k="
+                f"{sorted(selected_ks)}: per-k LUT groups without padding "
+                f"({lut_bytes} B <= budget {budget} B; padded SIMD would need "
+                f"{padded_simd_lut_bytes} B), avx2={avx2}, simd={simd_enabled}"
             )
         else:
             method = "oblivious_hybrid"
@@ -281,6 +406,11 @@ def plan_auto_from_trees(
         simd_enabled=simd_enabled,
         memory_budget_bytes=budget,
         reason=reason,
+        dedup_eligible=dedup_eligible,
+        d1_share=d1_share,
+        symmetry_score=symmetry_score,
+        padded_simd_lut_bytes=padded_simd_lut_bytes,
+        estimated_dedup_bytes=est_dedup,
     )
 
 

@@ -65,7 +65,13 @@ class ObliviousHybridGenerator(Generator):
         memory_budget_bytes: int | None = None,
         supports_avx2: bool | None = None,
         accum_double: bool = False,
+        feature_mode: str = "gather",
     ) -> None:
+        if feature_mode not in ("gather", "blend"):
+            raise ValueError(
+                f"Invalid feature_mode: '{feature_mode}'. Expected 'gather' or 'blend'"
+            )
+        self.feature_mode = feature_mode
         self.namespace = namespace
         self.float_type = float_type
         self.base_score = base_score
@@ -141,6 +147,7 @@ class ObliviousHybridGenerator(Generator):
                         base_score=0.0,
                         use_strict_lt=self.use_strict_lt,
                         accum_double=self.accum_double,
+                        feature_mode=self.feature_mode,
                     )
                 )
             else:

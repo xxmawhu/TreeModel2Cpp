@@ -101,6 +101,8 @@
 | **oblivious_scalar** | 任意 | ≤ 5 | ≤ 20 | 任意 | **5 ns/tree** |
 | **oblivious_simd** | 8的倍数 | ≤ 5 | ≤ 20 | 任意 | **4.5 ns/tree** |
 
+> 说明：本页数值来自早期单机口径。统一口径（CatBoost 500 树 depth=6 为主，XGBoost/LightGBM 对照）下的最新结果、去重/blend 新方法、局限性、BLOCKED 项与其他机器复现/结果合并流程见 [OPTIMIZATION_HISTORY_AND_LIMITS.md](OPTIMIZATION_HISTORY_AND_LIMITS.md)；跨机器统一基准脚本为 `tools/benchmark_variants.py`。
+
 ---
 
 ## 详细推荐

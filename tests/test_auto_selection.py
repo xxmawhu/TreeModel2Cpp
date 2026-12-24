@@ -214,6 +214,45 @@ def test_plan_soa_guardrails_and_fallback() -> None:
     assert deep.method == "branch_free"
 
 
+def test_plan_mixed_k_all_lut_uses_hybrid_without_padding() -> None:
+    from treemodel2cpp.core.auto_bench import feasible_candidates
+
+    trees = [_chain_tree(i, k) for i, k in enumerate([1, 2, 6, 12])]
+    # sum(2^k)*4 = 16,664 B fits, while naive padding to max k=12 needs 65,536 B.
+    plan = plan_auto_from_trees(
+        trees, memory_budget_bytes=32 * 1024, supports_avx2=True
+    )
+    # sum(2^k)*4 fits; naive SIMD padding to max k=12 would need 4*4096*4.
+    assert plan.method == "oblivious_hybrid"
+    assert len(plan.lut_tree_indices) == 4
+    assert plan.lut_memory_bytes == sum((1 << k) * 4 for k in (1, 2, 6, 12))
+    assert plan.padded_simd_lut_bytes == 4 * (1 << 12) * 4
+    assert "per-k LUT groups" in plan.reason
+    candidates = feasible_candidates(plan)
+    assert "oblivious_hybrid" in candidates
+    assert "oblivious_simd" not in candidates
+
+    # With a large enough budget, uniform-k forests still use SIMD.
+    uniform = plan_auto_from_trees(
+        [_chain_tree(i, 4) for i in range(4)],
+        memory_budget_bytes=256 * 1024,
+        supports_avx2=True,
+    )
+    assert uniform.method == "oblivious_simd"
+    assert uniform.padded_simd_lut_bytes == uniform.lut_memory_bytes
+
+
+def test_plan_padded_simd_candidate_when_within_budget() -> None:
+    from treemodel2cpp.core.auto_bench import feasible_candidates
+
+    trees = [_chain_tree(0, 2), _chain_tree(1, 3)]
+    plan = plan_auto_from_trees(trees, memory_budget_bytes=1024, supports_avx2=True)
+    assert plan.padded_simd_lut_bytes == 2 * (1 << 3) * 4
+    candidates = feasible_candidates(plan)
+    assert "oblivious_simd" in candidates
+    assert "oblivious_hybrid" in candidates
+
+
 def test_hybrid_generator_prediction_consistency() -> None:
     trees = [
         _chain_tree(0, 1, use_strict_lt=False),
@@ -308,9 +347,12 @@ def test_auto_real_models_selection_and_consistency() -> None:
     feasible = {
         "branch_free",
         "soa",
+        "soa_dedup",
+        "soa_dedup_blend",
         "oblivious_simd",
         "oblivious_scalar",
         "oblivious_hybrid",
+        "oblivious_hybrid_blend",
     }
     assert plan.method in feasible
     expected = model.predict(samples, prediction_type="RawFormulaVal")
@@ -368,7 +410,11 @@ def test_auto_lightgbm_hybrid_real_model() -> None:
     assert static_plan.max_depth > 12
 
     plan = treemodel2cpp.analyze_auto_selection(model)
-    assert plan.method in ("branch_free", "oblivious_hybrid")
+    assert plan.method in (
+        "branch_free",
+        "oblivious_hybrid",
+        "oblivious_hybrid_blend",
+    )
 
     expected = model.predict(samples, raw_score=True)
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -413,14 +459,23 @@ def test_auto_xgboost_base_score_path() -> None:
         num_boost_round=30,
     )
     static_plan = treemodel2cpp.analyze_auto_selection(model, measure=False)
-    assert static_plan.method in ("oblivious_simd", "oblivious_scalar")
+    assert static_plan.method in (
+        "oblivious_simd",
+        "oblivious_scalar",
+        "oblivious_hybrid",
+        "branch_free",
+    )
     assert static_plan.k_histogram
     plan = treemodel2cpp.analyze_auto_selection(model)
     assert plan.method in (
         "branch_free",
         "soa",
+        "soa_dedup",
+        "soa_dedup_blend",
         "oblivious_simd",
         "oblivious_scalar",
+        "oblivious_hybrid",
+        "oblivious_hybrid_blend",
     )
     samples = rng.normal(size=(20, 10)).astype(np.float32)
     expected = model.predict(xgb.DMatrix(samples), output_margin=True)
@@ -570,4 +625,154 @@ def test_build_time_benchmark_is_cached_and_stable() -> None:
     first = treemodel2cpp.select_method(model)
     second = treemodel2cpp.select_method(model)
     assert first == second
-    assert first in ("branch_free", "soa", "oblivious_simd", "oblivious_scalar")
+    assert first in (
+        "branch_free",
+        "soa",
+        "soa_dedup",
+        "soa_dedup_blend",
+        "oblivious_simd",
+        "oblivious_scalar",
+        "oblivious_hybrid",
+        "oblivious_hybrid_blend",
+    )
+
+
+def _layer_tree(tree_id: int, depth: int, *, strict_lt: bool = False) -> TreeData:
+    """Build a full binary tree where every node in a layer shares one condition."""
+    n_nodes = (1 << depth) - 1
+    left: list[int] = []
+    right: list[int] = []
+    splits: list[int] = []
+    thresholds: list[float] = []
+    for node in range(n_nodes):
+        lc = 2 * node + 1
+        rc = 2 * node + 2
+        left.append(lc if lc < n_nodes else -(lc - n_nodes + 1))
+        right.append(rc if rc < n_nodes else -(rc - n_nodes + 1))
+        layer = (node + 1).bit_length() - 1
+        splits.append((tree_id + layer) % 4)
+        thresholds.append(0.25 + layer * 0.5)
+    return TreeData(
+        tree_id=tree_id,
+        num_leaves=1 << depth,
+        split_feature=splits,
+        threshold=thresholds,
+        left_child=left,
+        right_child=right,
+        leaf_value=[float(tree_id * 10 + i) for i in range(1 << depth)],
+        use_strict_lt=strict_lt,
+    )
+
+
+def test_plan_dedup_eligibility_and_candidates() -> None:
+    from treemodel2cpp.core.auto_bench import feasible_candidates
+
+    symmetric = [_layer_tree(i, 2) for i in range(9)]
+    plan = plan_auto_from_trees(
+        symmetric,
+        memory_budget_bytes=256 * 1024,
+        supports_avx2=True,
+        k_cap_max=0,
+    )
+    assert plan.dedup_eligible
+    assert plan.d1_share == pytest.approx(1.0)
+    assert plan.symmetry_score == pytest.approx(1.0)
+    candidates = feasible_candidates(plan)
+    assert "soa_dedup" in candidates
+    assert "soa_dedup_blend" in candidates
+
+    asymmetric = [_complete_tree(i, 3) for i in range(4)]
+    bad_plan = plan_auto_from_trees(
+        asymmetric,
+        memory_budget_bytes=256 * 1024,
+        supports_avx2=True,
+        k_cap_max=0,
+    )
+    assert not bad_plan.dedup_eligible
+    bad_candidates = feasible_candidates(bad_plan)
+    assert "soa_dedup" not in bad_candidates
+    assert "soa_dedup_blend" not in bad_candidates
+
+
+@pytest.mark.parametrize("feature_mode", ["gather", "blend"])
+@pytest.mark.parametrize("strict_lt", [False, True])
+def test_soa_dedup_generator_prediction_consistency(
+    feature_mode: str,
+    strict_lt: bool,
+    tmp_path: Path,
+) -> None:
+    from treemodel2cpp.generators.soa_dedup_generator import SoaDedupGenerator
+
+    trees = [
+        _layer_tree(0, 2, strict_lt=strict_lt),
+        _layer_tree(1, 2, strict_lt=strict_lt),
+        _layer_tree(2, 2, strict_lt=strict_lt),
+        _layer_tree(3, 2, strict_lt=strict_lt),
+        _long_tree(4, 2, strict_lt=strict_lt),
+    ]
+    rng = np.random.default_rng(11)
+    samples = rng.normal(size=(25, 4)).astype(np.float32)
+    expected = np.array(
+        [sum(predict_original_scalar(t, row) for t in trees) for row in samples],
+        dtype=np.float64,
+    )
+    header = tmp_path / f"dedup_{feature_mode}_{strict_lt}.hpp"
+    SoaDedupGenerator(
+        namespace="dedup_test",
+        base_score=0.0,
+        use_strict_lt=strict_lt,
+        feature_mode=feature_mode,
+    ).generate(trees, header)
+    _compile_and_check(
+        tmp_path,
+        header,
+        samples,
+        expected.astype(np.float32),
+        namespace="dedup_test",
+        use_mavx2=True,
+        tolerance=1e-3,
+    )
+
+
+def test_soa_dedup_generator_tail_and_single_split(tmp_path: Path) -> None:
+    from treemodel2cpp.generators.soa_dedup_generator import SoaDedupGenerator
+
+    trees = [_layer_tree(i, 1) for i in range(9)]
+    header = tmp_path / "dedup_depth1.hpp"
+    SoaDedupGenerator(namespace="dedup_one").generate(trees, header)
+    samples = np.array(
+        [
+            [0.0, 0.1, 0.2, 0.3],
+            [0.3, 0.0, 0.4, 0.2],
+            [0.7, 0.5, 0.1, 0.4],
+            [1.2, 0.9, 0.8, 0.7],
+        ],
+        dtype=np.float32,
+    )
+    expected = np.array(
+        [
+            sum(predict_original_scalar(t, row.tolist()) for t in trees)
+            for row in samples
+        ],
+        dtype=np.float32,
+    )
+    _compile_and_check(
+        tmp_path,
+        header,
+        samples,
+        expected,
+        namespace="dedup_one",
+        use_mavx2=True,
+        tolerance=1e-3,
+    )
+
+
+def _long_tree(tree_id: int, depth: int, *, strict_lt: bool = False) -> TreeData:
+    """Build a tree whose last layer has distinct conditions across nodes."""
+    tree = _layer_tree(tree_id, depth, strict_lt=strict_lt)
+    if depth >= 2:
+        base = (1 << (depth - 1)) - 1
+        for node in range(base, len(tree.split_feature)):
+            tree.split_feature[node] = (tree_id + node) % 4
+            tree.threshold[node] = 0.1 + node * 0.17
+    return tree

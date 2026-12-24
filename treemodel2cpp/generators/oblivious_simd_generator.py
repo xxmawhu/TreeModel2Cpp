@@ -37,7 +37,13 @@ class ObliviousSimdGenerator(ObliviousGenerator):
         base_score: float = 0.0,
         use_strict_lt: bool = False,
         accum_double: bool = False,
+        feature_mode: str = "gather",
     ) -> None:
+        if feature_mode not in ("gather", "blend"):
+            raise ValueError(
+                f"Invalid feature_mode: '{feature_mode}'. Expected 'gather' or 'blend'"
+            )
+        self.feature_mode = feature_mode
         super().__init__(
             namespace=namespace,
             float_type=float_type,
@@ -111,38 +117,113 @@ class ObliviousSimdGenerator(ObliviousGenerator):
                     f"    static const {ft} gth[{total_gth}] = {{{gth_str}}};",
                     f"    static const {ft} glv[{total_glv}] = {{{glv_str}}};",
                     "",
-                    "    // SIMD loop: 8 trees per group",
-                    "    for (int g = 0; g < NG; g++) {",
-                    "        __m256i idx = _mm256_set1_epi32(0);",
-                    "        const int32_t* gf = gfi + g * 8 * DEPTH;",
-                    f"        const {ft}* gt = gth + g * 8 * DEPTH;",
-                    "",
-                    "        for (int d = 0; d < DEPTH; d++) {",
-                    "            __m256i fids = _mm256_loadu_si256((const __m256i*)(gf + d * 8));",
-                    "            __m256 fvals = _mm256_i32gather_ps(features, fids, 4);",
-                    "            __m256 ths = _mm256_loadu_ps(gt + d * 8);",
-                    f"            __m256 cmp = _mm256_cmp_ps(fvals, ths, {simd_pred});",
-                    "            __m256i bit = _mm256_and_si256(_mm256_castps_si256(cmp), _mm256_set1_epi32(1 << d));",
-                    "            idx = _mm256_or_si256(idx, bit);",
-                    "        }",
-                    "",
-                    "        alignas(32) int ii[8];",
-                    "        _mm256_store_si256((__m256i*)ii, idx);",
-                    f"        const {ft}* gl = glv + g * 8 * {n_leaves};",
+                ]
+            )
+
+            def _append_leaf_sum(group_expr: str) -> None:
+                """Emit accumulation of 8 leaf lookups for one 8-tree group."""
+                lines.append(
                     (
                         f"        total += (double)gl[ii[0]] + (double)gl[{n_leaves} + ii[1]] + (double)gl[{2 * n_leaves} + ii[2]] + (double)gl[{3 * n_leaves} + ii[3]]"
                         if self.accum_double
                         else f"        total += gl[ii[0]] + gl[{n_leaves} + ii[1]] + gl[{2 * n_leaves} + ii[2]] + gl[{3 * n_leaves} + ii[3]]"
-                    ),
+                    )
+                )
+                lines.append(
                     (
                         f"              + (double)gl[{4 * n_leaves} + ii[4]] + (double)gl[{5 * n_leaves} + ii[5]] + (double)gl[{6 * n_leaves} + ii[6]] + (double)gl[{7 * n_leaves} + ii[7]];"
                         if self.accum_double
                         else f"              + gl[{4 * n_leaves} + ii[4]] + gl[{5 * n_leaves} + ii[5]] + gl[{6 * n_leaves} + ii[6]] + gl[{7 * n_leaves} + ii[7]];"
-                    ),
-                    "    }",
-                    "",
-                ]
-            )
+                    )
+                )
+
+            if self.feature_mode == "gather":
+                lines.extend(
+                    [
+                        "    // SIMD loop: 8 trees per group",
+                        "    for (int g = 0; g < NG; g++) {",
+                        "        __m256i idx = _mm256_set1_epi32(0);",
+                        "        const int32_t* gf = gfi + g * 8 * DEPTH;",
+                        f"        const {ft}* gt = gth + g * 8 * DEPTH;",
+                        "",
+                        "        for (int d = 0; d < DEPTH; d++) {",
+                        "            __m256i fids = _mm256_loadu_si256((const __m256i*)(gf + d * 8));",
+                        "            __m256 fvals = _mm256_i32gather_ps(features, fids, 4);",
+                        "            __m256 ths = _mm256_loadu_ps(gt + d * 8);",
+                        f"            __m256 cmp = _mm256_cmp_ps(fvals, ths, {simd_pred});",
+                        "            __m256i bit = _mm256_and_si256(_mm256_castps_si256(cmp), _mm256_set1_epi32(1 << d));",
+                        "            idx = _mm256_or_si256(idx, bit);",
+                        "        }",
+                        "",
+                        "        alignas(32) int ii[8];",
+                        "        _mm256_store_si256((__m256i*)ii, idx);",
+                        f"        const {ft}* gl = glv + g * 8 * {n_leaves};",
+                    ]
+                )
+                _append_leaf_sum("g")
+                lines.append("    }")
+                lines.append("")
+            else:
+                max_feat = max(data.feature_ids, default=0) + 1
+                lines.extend(
+                    [
+                        f"    alignas(32) float bcast[{max_feat} * 8];",
+                        f"    for (int f = 0; f < {max_feat}; ++f) "
+                        "_mm256_store_ps(bcast + f * 8, _mm256_set1_ps(features[f]));",
+                        "    // Pre-broadcast feature supply + compile-time blend masks",
+                    ]
+                )
+                for g in range(n_groups):
+                    lines.append("    {")
+                    lines.append("        __m256i idx = _mm256_set1_epi32(0);")
+                    for d in range(depth):
+                        fids = [
+                            data.feature_ids[(g * 8 + lane) * depth + d]
+                            for lane in range(8)
+                        ]
+                        distinct: list[int] = []
+                        for fid in fids:
+                            if fid not in distinct:
+                                distinct.append(fid)
+                        lines.append("        {")
+                        lines.append(
+                            "            __m256 fvals = "
+                            f"_mm256_load_ps(bcast + {distinct[0]} * 8);"
+                        )
+                        for fid in distinct[1:]:
+                            mask = [-1 if f == fid else 0 for f in fids]
+                            ms = ", ".join(map(str, mask))
+                            lines.append(
+                                "            { __m256 m = _mm256_castsi256_ps("
+                                f"_mm256_setr_epi32({ms}));"
+                            )
+                            lines.append(
+                                "              fvals = _mm256_blendv_ps(fvals, "
+                                f"_mm256_load_ps(bcast + {fid} * 8), m); }}"
+                            )
+                        pos = (g * depth + d) * 8
+                        lines.append(
+                            f"            __m256 ths = _mm256_loadu_ps(gth + {pos});"
+                        )
+                        lines.append(
+                            "            __m256 cmp = "
+                            f"_mm256_cmp_ps(fvals, ths, {simd_pred});"
+                        )
+                        lines.append(
+                            "            __m256i bit = _mm256_and_si256("
+                            "_mm256_castps_si256(cmp), "
+                            f"_mm256_set1_epi32({1 << d}));"
+                        )
+                        lines.append("            idx = _mm256_or_si256(idx, bit);")
+                        lines.append("        }")
+                    lines.append("        alignas(32) int ii[8];")
+                    lines.append("        _mm256_store_si256((__m256i*)ii, idx);")
+                    lines.append(
+                        f"        const {ft}* gl = glv + {g} * 8 * {n_leaves};"
+                    )
+                    _append_leaf_sum(str(g))
+                    lines.append("    }")
+                lines.append("")
 
         # --- Remainder trees (scalar fallback) ---
         if remainder > 0:

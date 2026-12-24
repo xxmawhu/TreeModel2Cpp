@@ -21,6 +21,7 @@ from .generators.cpp_generator import CPPGenerator
 from .generators.oblivious_hybrid_generator import ObliviousHybridGenerator
 from .generators.oblivious_scalar_generator import ObliviousScalarGenerator
 from .generators.oblivious_simd_generator import ObliviousSimdGenerator
+from .generators.soa_dedup_generator import SoaDedupGenerator
 from .generators.soa_nopad_generator import SoaNoPadGenerator
 from .types import FloatType, MethodType
 
@@ -43,6 +44,7 @@ __all__ = [
     "ObliviousSimdGenerator",
     "ObliviousHybridGenerator",
     "SoaNoPadGenerator",
+    "SoaDedupGenerator",
     "MethodType",
     "FloatType",
 ]
@@ -57,6 +59,9 @@ SUPPORTED_METHODS = (
     "oblivious_scalar",
     "oblivious_simd",
     "oblivious_hybrid",
+    "oblivious_hybrid_blend",
+    "soa_dedup",
+    "soa_dedup_blend",
 )
 SUPPORTED_FLOAT_TYPES = ("float", "double")
 
@@ -134,7 +139,10 @@ def _validate_method(method: str) -> None:
             f"  - 'if_else': Conditionals (simple, exact)\n"
             f"  - 'oblivious_scalar': LUT lookup (for symmetric trees)\n"
             f"  - 'oblivious_simd': AVX2 8-tree parallel (for symmetric trees)\n"
-            f"  - 'oblivious_hybrid': per-tree LUT groups + traversal remainder"
+            f"  - 'oblivious_hybrid': per-tree LUT groups + traversal remainder\n"
+            f"  - 'oblivious_hybrid_blend': hybrid with pre-broadcast feature supply\n"
+            f"  - 'soa_dedup': layer-condition deduplicated SoA (AVX2 float32)\n"
+            f"  - 'soa_dedup_blend': soa_dedup with pre-broadcast feature supply"
         )
 
 
@@ -247,6 +255,10 @@ def gen_header(
             - "oblivious_scalar": LUT lookup (for CatBoost/symmetric trees)
             - "oblivious_simd": AVX2 8-tree parallel (for CatBoost)
             - "oblivious_hybrid": per-tree LUT groups + traversal remainder
+            - "oblivious_hybrid_blend": oblivious_hybrid + pre-broadcast blend
+              feature supply (E3 candidate)
+            - "soa_dedup": layer-condition deduplicated SoA (AVX2 float32)
+            - "soa_dedup_blend": soa_dedup + pre-broadcast blend supply
 
             Note: "auto" applies computable oblivious LUT criteria
             (per-tree k<=20, cumulative sum(2^k_t * 4) within memory budget,
@@ -288,10 +300,18 @@ def gen_header(
     if resolved_method == "auto":
         resolved_method = select_method(model, float_type=float_type)
         logger.info(f"Auto-selected method: {resolved_method}")
-    if resolved_method == "oblivious_simd" and float_type != "float":
+    if (
+        resolved_method
+        in (
+            "oblivious_simd",
+            "soa_dedup",
+            "soa_dedup_blend",
+        )
+        and float_type != "float"
+    ):
         raise ValueError(
-            "method='oblivious_simd' requires float_type='float' "
-            "(AVX2 gather uses 32-bit lanes); use 'oblivious_scalar' or 'auto'"
+            f"method='{resolved_method}' requires float_type='float' "
+            "(AVX2 uses 32-bit float lanes); use 'oblivious_scalar', 'soa' or 'auto'"
         )
 
     parser = ModelParser()
@@ -333,13 +353,27 @@ def gen_header(
             use_strict_lt=use_strict_lt,
             accum_double=accum_double,
         )
-    elif resolved_method == "oblivious_hybrid":
+    elif resolved_method in ("oblivious_hybrid", "oblivious_hybrid_blend"):
         generator = ObliviousHybridGenerator(
             namespace=namespace,
             float_type=float_type,
             base_score=base_score,
             use_strict_lt=use_strict_lt,
             accum_double=accum_double,
+            feature_mode=(
+                "blend" if resolved_method == "oblivious_hybrid_blend" else "gather"
+            ),
+        )
+    elif resolved_method in ("soa_dedup", "soa_dedup_blend"):
+        generator = SoaDedupGenerator(
+            namespace=namespace,
+            float_type=float_type,
+            base_score=base_score,
+            use_strict_lt=use_strict_lt,
+            accum_double=accum_double,
+            feature_mode=(
+                "blend" if resolved_method == "soa_dedup_blend" else "gather"
+            ),
         )
     elif resolved_method == "soa":
         generator = SoaNoPadGenerator(
@@ -464,10 +498,18 @@ def build_so(
     if resolved_method == "auto":
         resolved_method = select_method(model, float_type=float_type)
         logger.info(f"Auto-selected method for build_so: {resolved_method}")
-    if resolved_method == "oblivious_simd" and float_type != "float":
+    if (
+        resolved_method
+        in (
+            "oblivious_simd",
+            "soa_dedup",
+            "soa_dedup_blend",
+        )
+        and float_type != "float"
+    ):
         raise ValueError(
-            "method='oblivious_simd' requires float_type='float' "
-            "(AVX2 gather uses 32-bit lanes); use 'oblivious_scalar' or 'auto'"
+            f"method='{resolved_method}' requires float_type='float' "
+            "(AVX2 uses 32-bit float lanes); use 'oblivious_scalar', 'soa' or 'auto'"
         )
 
     supported_for_so = (
@@ -477,6 +519,9 @@ def build_so(
         "oblivious_scalar",
         "oblivious_simd",
         "oblivious_hybrid",
+        "oblivious_hybrid_blend",
+        "soa_dedup",
+        "soa_dedup_blend",
     )
     if resolved_method not in supported_for_so:
         logger.warning(
@@ -639,7 +684,7 @@ def _get_compile_flag_candidates(
     else:
         base = ["-fPIC", "-shared"]
 
-    if method == "soa":
+    if method in ("soa", "soa_dedup", "soa_dedup_blend"):
         # SOA method benefits from -Ofast for SIMD optimization
         opt_levels = [
             ["-Ofast", "-march=native", "-mavx2", "-fno-omit-frame-pointer"],
@@ -655,7 +700,7 @@ def _get_compile_flag_candidates(
             ["-Os", "-msse4.2", "-fno-omit-frame-pointer"],
             ["-Os", "-fno-omit-frame-pointer"],
         ]
-    elif method in ("oblivious_simd", "oblivious_hybrid"):
+    elif method in ("oblivious_simd", "oblivious_hybrid", "oblivious_hybrid_blend"):
         opt_levels = [
             ["-O3", "-march=native", "-mavx2"],
             ["-O3", "-march=x86-64-v3"],

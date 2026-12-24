@@ -10,12 +10,19 @@ DESIGN RATIONALE:
     Selection is a pure function of parsed tree statistics and explicit
     budgets.  Oblivious candidates are ranked by the cumulative curve
     sum(2^k_t * 4 bytes) starting at k<=12 (16 KiB/tree) and lowered until the
-    total fits the 256 KiB memory budget.  Remaining trees use traversal code.
+    total fits the 256 KiB memory budget.  A forest that is entirely LUT trees
+    uses ``oblivious_simd`` only when all trees share one k (the generator pads
+    every tree to the maximum k, so mixed k would allocate
+    ``n_trees * 2^max_k * 4`` bytes); otherwise it uses per-k groups
+    (``oblivious_hybrid``) without padding.  Remaining trees use traversal code.
 
 EVIDENCE:
     Independent inputs:
-    - CatBoost 500 trees depth=6: all k=6 -> oblivious_simd (128,000 B).
-    - XGBoost 500 trees max_depth=6: k 1..12 -> oblivious_simd (121,648 B).
+    - CatBoost 500 trees depth=6: all k=6 -> uniform LUT 128,000 B;
+      padded SIMD equals LUT, so oblivious_simd passes the budget gate.
+    - XGBoost 500 trees max_depth=6: k 1..12, LUT sum(2^k*4)=121,648 B;
+      padded SIMD would need 8,192,000 B > budget, so static selection uses
+      oblivious_hybrid (per-k groups, no padding).
     - LightGBM 437 trees (num_leaves 31/63/127): k 1..32, k<=12 selects
       310 trees (66,576 B), rest traversal -> oblivious_hybrid; SoA rejected
       by depth 15 > 12, fill 0.00028 < 0.5, est bytes > budget.
@@ -190,14 +197,20 @@ def select_method(
     1. Static guardrails build the feasible candidate set:
        - Oblivious LUT criteria: per-tree k <= 20, cumulative
          sum(2^k_t * float_bytes) within memory budget, k_cap lowered from
-         12 until the curve fits; all trees -> oblivious_simd/scalar, subset
-         -> oblivious_hybrid.
+         12 until the curve fits; uniform-k forest -> oblivious_simd/scalar,
+         mixed-k forest -> oblivious_hybrid per-k groups (oblivious_simd only
+         when padded bytes fit the budget), subset -> oblivious_hybrid.
        - SoA guardrails: max_depth <= 12, fill_rate >= 0.5, estimated
          read-only bytes within memory budget.
+       - Dedup eligibility: d1_share >= 0.5 or (fill_rate >= 0.5 and
+         symmetry_score >= 0.8), plus max_depth <= 12, float32, AVX2 and
+         estimated dedup bytes within budget -> soa_dedup candidates.
        - branch_free is always a candidate.
     2. When more than one candidate exists and ``measure`` is True (default),
        compile each candidate header with the production generator and time
        it on the target machine (3 repetitions median), selecting the fastest.
+       Feasible candidates include oblivious_hybrid_blend (AVX2) and
+       soa_dedup/soa_dedup_blend when the dedup eligibility gate passes.
     3. Otherwise branch_free.
 
     Args:
@@ -209,7 +222,8 @@ def select_method(
 
     Returns:
         Method name string: "oblivious_simd", "oblivious_scalar",
-        "oblivious_hybrid", "soa", or "branch_free".
+        "oblivious_hybrid", "oblivious_hybrid_blend", "soa", "soa_dedup",
+        "soa_dedup_blend", or "branch_free".
 
     Raises:
         TypeError: If model is None or unsupported type.
@@ -248,11 +262,11 @@ def get_compile_hints(method: str) -> list[str]:
     Returns:
         List of recommended compiler flags.
     """
-    if method == "soa":
+    if method in ("soa", "soa_dedup", "soa_dedup_blend"):
         return ["-Ofast", "-march=native", "-mavx2"]
     if method == "branch_free":
         return ["-Os", "-march=native"]
-    if method in ("oblivious_simd", "oblivious_hybrid"):
+    if method in ("oblivious_simd", "oblivious_hybrid", "oblivious_hybrid_blend"):
         return ["-O3", "-march=native", "-mavx2"]
     if method == "oblivious_scalar":
         return ["-O3", "-march=native"]

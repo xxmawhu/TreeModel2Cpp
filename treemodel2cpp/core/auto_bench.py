@@ -54,6 +54,7 @@ from ..generators.cpp_generator import CPPGenerator
 from ..generators.oblivious_hybrid_generator import ObliviousHybridGenerator
 from ..generators.oblivious_scalar_generator import ObliviousScalarGenerator
 from ..generators.oblivious_simd_generator import ObliviousSimdGenerator
+from ..generators.soa_dedup_generator import SoaDedupGenerator
 from ..generators.soa_nopad_generator import SoaNoPadGenerator
 
 _BENCH_NAMESPACE = "tm2c_bench"
@@ -82,12 +83,29 @@ def feasible_candidates(plan: AutoPlan) -> list[str]:
     )
     if soa_ok:
         candidates.append("soa")
+    # E3: layer-dedup SoA candidates require the dedup eligibility gate,
+    # SoA depth guardrail, AVX2 and float32 (generator constraints).
+    if (
+        plan.dedup_eligible
+        and plan.max_depth <= DEFAULT_SOA_MAX_DEPTH
+        and plan.float_type == "float"
+        and plan.simd_enabled
+        and plan.estimated_dedup_bytes <= plan.memory_budget_bytes
+    ):
+        candidates.append("soa_dedup")
+        candidates.append("soa_dedup_blend")
     if plan.lut_tree_indices:
-        if not plan.traversal_tree_indices:
+        selected_ks = {plan.k_values[i] for i in plan.lut_tree_indices}
+        padded_fits_budget = plan.padded_simd_lut_bytes <= plan.memory_budget_bytes
+        if not plan.traversal_tree_indices and (
+            len(selected_ks) <= 1 or padded_fits_budget
+        ):
             candidates.append(
                 "oblivious_simd" if plan.simd_enabled else "oblivious_scalar"
             )
         candidates.append("oblivious_hybrid")
+        if plan.simd_enabled:
+            candidates.append("oblivious_hybrid_blend")
     return candidates
 
 
@@ -137,6 +155,31 @@ def _generate_candidate_header(
             base_score=base_score,
             use_strict_lt=use_strict_lt,
             supports_avx2=supports_avx2,
+        ).generate(trees, output_path)
+    elif method == "oblivious_hybrid_blend":
+        ObliviousHybridGenerator(
+            namespace=namespace,
+            float_type=float_type,
+            base_score=base_score,
+            use_strict_lt=use_strict_lt,
+            supports_avx2=supports_avx2,
+            feature_mode="blend",
+        ).generate(trees, output_path)
+    elif method == "soa_dedup":
+        SoaDedupGenerator(
+            namespace=namespace,
+            float_type=float_type,
+            base_score=base_score,
+            use_strict_lt=use_strict_lt,
+            feature_mode="gather",
+        ).generate(trees, output_path)
+    elif method == "soa_dedup_blend":
+        SoaDedupGenerator(
+            namespace=namespace,
+            float_type=float_type,
+            base_score=base_score,
+            use_strict_lt=use_strict_lt,
+            feature_mode="blend",
         ).generate(trees, output_path)
     else:
         raise ValueError(f"Unsupported auto benchmark candidate: {method}")

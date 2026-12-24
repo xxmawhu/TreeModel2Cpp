@@ -10,6 +10,9 @@ MethodType = Literal[
     "oblivious_scalar",
     "oblivious_simd",
     "oblivious_hybrid",
+    "oblivious_hybrid_blend",
+    "soa_dedup",
+    "soa_dedup_blend",
 ]
 FloatType = Literal["float", "double"]
 

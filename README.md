@@ -116,15 +116,18 @@ int main() {
 
 ## 方法选择
 
-`method="auto"`（默认）按可计算判据选择：
+`method="auto"`（默认）按可计算护栏生成可行候选，并在目标机器上做构建期微基准选出最快方法：
 
-1. **oblivious LUT**：每棵树计算 k = 唯一 `(feature, threshold)` 对数；仅考虑 k ≤ 20。预算默认 256 KiB。从 `k_cap=12` 向下扫描累积 LUT 字节 `Σ2^k_t×4`（float32），取满足预算的最大 cap：
-   - 全部树 k ≤ cap：AVX2 且 float32 → `oblivious_simd`，否则 `oblivious_scalar`
-   - 仅部分树满足：`oblivious_hybrid`（k ≤ cap 按 k 分组生成 LUT，其余树用 `branch_free` 遍历）
+1. **oblivious LUT**：每棵树计算 k = 唯一 `(feature, threshold)` 对数；仅考虑 k ≤ 20。预算默认 256 KiB。按 k 分组计算 LUT 字节；`oblivious_simd` 会补齐到 `2^max_k`，仅在全部树同 k 或 padded 字节 `n_trees×2^max_k×4 ≤ 预算` 时进入候选：
+   - 同 k 且 AVX2 + float32 → `oblivious_simd`，否则 `oblivious_scalar`
+   - k 混合 → `oblivious_hybrid`（按 k 分组不补齐），AVX2 时增加 `oblivious_hybrid_blend`
 2. **SoA 护栏**：`max_depth ≤ 12`、填充率 `总叶数/(树数×2^max_depth) ≥ 0.5`、预估只读字节 ≤ 预算 → `soa`
-3. 否则 `branch_free`
+3. **层去重护栏**：`d1_share ≥ 0.5` 或（填充率 ≥ 0.5 且对称度 ≥ 0.8），`max_depth ≤ 12`、float32、AVX2，且预估 dedup 字节 ≤ 预算 → `soa_dedup`（AVX2 再加 `soa_dedup_blend`）
+4. `branch_free` 恒可用；`auto` 编译并计时可行候选后选择最快者
 
-调用 `treemodel2cpp.analyze_auto_selection(model)` 可读取 `k_histogram`、`k_cumulative`、`k_cap`、`lut_memory_bytes`、`fill_rate`、`estimated_soa_bytes` 与选型 `reason`。
+调用 `treemodel2cpp.analyze_auto_selection(model)` 可读取 `k_histogram`、`lut_memory_bytes`、`padded_simd_lut_bytes`、`fill_rate`、`estimated_soa_bytes`、`dedup_eligible`、`d1_share`、`symmetry_score`、`estimated_dedup_bytes` 与选型 `reason`。
+
+优化过程、失败方案、性能边界、BLOCKED 项与其他机器复现/结果合并流程见 [docs/OPTIMIZATION_HISTORY_AND_LIMITS.md](docs/OPTIMIZATION_HISTORY_AND_LIMITS.md)；跨机器统一基准脚本：`python3 tools/benchmark_variants.py`。
 
 ## 使用头文件 (C++)
 
@@ -298,7 +301,7 @@ python3 model2so.py --modelpath MODEL --savepath OUTPUT.so [OPTIONS]
 treemodel2cpp.build_so(
     model,                  # 模型对象
     save_path="model.so",   # 输出 .so 路径
-    method="auto",          # auto/soa/branch_free/oblivious_scalar/oblivious_simd/oblivious_hybrid
+    method="auto",          # auto/soa/soa_dedup/soa_dedup_blend/branch_free/oblivious_scalar/oblivious_simd/oblivious_hybrid/oblivious_hybrid_blend
     float_type="float",     # "float" 或 "double"
     compiler="g++",         # g++ 路径
     std=None,               # C++ 标准 (None=自动检测)
@@ -341,6 +344,9 @@ $ ldd model.so
 | `oblivious_scalar` | CatBoost 对称树 |
 | `oblivious_simd` | CatBoost 对称树 + AVX2 (2.15 ns/tree, 最快) |
 | `oblivious_hybrid` | 森林内 k 分布跨度大：低 k 分组 LUT + 高 k `branch_free` 遍历 |
+| `oblivious_hybrid_blend` | `oblivious_hybrid` 的预广播 + 静态 blend 特征供给版本（AVX2） |
+| `soa_dedup` | 高对称/高去重森林（CatBoost、部分 XGBoost）：层内条件去重 + AVX2，需 `depth ≤ 12` |
+| `soa_dedup_blend` | `soa_dedup` + 广播层预广播静态 blend 特征供给（AVX2） |
 
 ## 版本兼容性
 
