@@ -89,7 +89,9 @@ class SoaNoPadGenerator(Generator):
         ft = self.float_type
         sfx = "f" if ft == "float" else ""
         simd_pred = "_CMP_GE_OS" if self.use_strict_lt else "_CMP_GT_OS"
-        scalar_cmp_op = ">=" if self.use_strict_lt else "<="
+        # d>0 标量尾部的 gr 语义是「是否走向右子树」：
+        # strict_lt: 右子树条件 fv >= th；default(<=): 右子树条件 fv > th
+        scalar_cmp_op = ">=" if self.use_strict_lt else ">"
         # Depth 0 scalar tail must use correct comparison direction to match
         # SIMD _CMP_GE_OS/_CMP_GT_OS semantics:
         #   strict_lt: SIMD _CMP_GE_OS → fv >= th → right; scalar: fv < th → left

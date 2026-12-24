@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -358,27 +359,46 @@ class TreeData:
         lut: list[float] = [0.0] * n_lut
 
         for idx in range(n_lut):
-            # 构造虚拟样本的特征值
-            # 初始化为满足所有"走 left"的条件
-            virtual_sample: dict[int, float] = {}
-
+            # 构造虚拟样本的特征值：按特征聚合全部 go_left / go_right 约束。
+            # 同一特征可能在多个分裂层出现，不能逐条覆盖（旧实现会丢弃先前约束）。
+            left_max: dict[int, float] = {}
+            right_max: dict[int, float] = {}
             for split_idx, (feat, th) in enumerate(unique_splits):
                 go_left = (idx & (1 << split_idx)) == 0
                 if go_left:
-                    # 需要满足 feat <= th
-                    # 如果 feat 已有值，确保它 <= th（如果已满足则不改）
-                    if feat in virtual_sample:
-                        if virtual_sample[feat] > th:
-                            virtual_sample[feat] = th - 0.001
-                    else:
-                        virtual_sample[feat] = th - 0.001
+                    if feat not in left_max or th < left_max[feat]:
+                        left_max[feat] = th
                 else:
-                    # 需要满足 feat > th
-                    if feat in virtual_sample:
-                        if virtual_sample[feat] <= th:
-                            virtual_sample[feat] = th + 0.001
-                    else:
-                        virtual_sample[feat] = th + 0.001
+                    if feat not in right_max or th > right_max[feat]:
+                        right_max[feat] = th
+
+            virtual_sample: dict[int, float] = {}
+            feasible = True
+            for feat in set(left_max) | set(right_max):
+                upper = left_max.get(feat)
+                lower = right_max.get(feat)
+                if upper is not None and lower is not None:
+                    # strict_lt: 左 v<th、右 v>=th；default: 左 v<=th、右 v>th
+                    if lower >= upper:
+                        feasible = False
+                        break
+                    virtual_sample[feat] = lower if self.use_strict_lt else upper
+                elif upper is not None:
+                    virtual_sample[feat] = (
+                        math.nextafter(upper, -math.inf)
+                        if self.use_strict_lt
+                        else upper
+                    )
+                else:
+                    assert lower is not None
+                    virtual_sample[feat] = (
+                        lower if self.use_strict_lt else math.nextafter(lower, math.inf)
+                    )
+
+            if not feasible:
+                # 同一特征无任何实数值可同时满足该位组合，属不可达 LUT 项
+                lut[idx] = 0.0
+                continue
 
             # 用虚拟样本遍历原树
             current_node = 0

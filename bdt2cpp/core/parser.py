@@ -583,5 +583,5 @@ class ModelParser:
             left_child=left_child,
             right_child=right_child,
             leaf_value=reordered_leaves,
-            use_strict_lt=True,  # CatBoost uses strict less-than
+            use_strict_lt=False,  # CatBoost goes left when feature <= border
         )

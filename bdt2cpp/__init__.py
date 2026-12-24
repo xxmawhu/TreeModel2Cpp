@@ -277,8 +277,8 @@ def gen_header(
         )
 
     # Determine comparison operator from model type
-    # XGBoost and CatBoost use strict less-than (<), LightGBM uses <=
-    use_strict_lt = parser.model_type != ModelType.LIGHTGBM
+    # XGBoost uses strict less-than (<); LightGBM and CatBoost use <=
+    use_strict_lt = parser.model_type == ModelType.XGBOOST
 
     if cstyle:
         generator: Generator = CGenerator(
