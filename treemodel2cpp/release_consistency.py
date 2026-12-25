@@ -176,9 +176,9 @@ def check_consistency(
       4. Public docs contain no removed legacy package name.
       5. Main docs do not hardcode environment-dependent pytest pass/skip
          counts; they point at pytest/CI instead.
-      6. Release mechanism wiring: pre-commit, commit hook, post-commit hook,
-         CI and release workflow reference the consistency/release scripts and
-         ``docs/rules.md`` agrees with the release target paths.
+      6. Release mechanism wiring: pre-commit, commit hook and post-commit hook
+         reference the consistency/release scripts (local only, no automatic
+         PyPI upload) and ``docs/rules.md`` agrees with the release target paths.
     """
     repo = find_repo_root(root)
     errors: list[str] = []
@@ -273,16 +273,8 @@ def check_consistency(
     required_markers: dict[str, tuple[tuple[str, ...], ...]] = {
         ".pre-commit-config.yaml": (("check_release_consistency.py",),),
         "scripts/commit-hook.sh": (("check_release_consistency.py",),),
-        "scripts/post-commit-hook.sh": (("scripts/release.py",),),
-        ".github/workflows/ci.yml": (
-            ("check_release_consistency.py",),
-            ("pytest",),
-        ),
-        ".github/workflows/release.yml": (
-            ("check_release_consistency.py",),
-            ("scripts/release.py",),
-            ("pypi",),
-        ),
+        "scripts/post-commit-hook.sh": (("treemodel2cpp-", "build --wheel"),),
+        "scripts/release.py": (("check", "build", "publish"),),
     }
     for rel, marker_groups in required_markers.items():
         path = repo / rel

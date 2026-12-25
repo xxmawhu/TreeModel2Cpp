@@ -9,9 +9,9 @@ Provides deterministic CLI-only release steps:
 
 No web UI action is required.  Authentication uses standard twine sources:
 ``TWINE_USERNAME``/``TWINE_PASSWORD`` (e.g. username ``__token__`` and a PyPI
-API token) or ``~/.pypirc``.  In CI, tag-triggered workflow can use PyPI
-Trusted Publishing.  When credentials are absent, ``--allow-missing-credentials``
-makes publish a logged BLOCKED skip (exit 0); without the flag it exits 2.
+API token) or ``~/.pypirc``.  Publish is manual only; post-commit never invokes
+it.  When credentials are absent, ``--allow-missing-credentials`` makes publish
+a logged BLOCKED skip (exit 0); without the flag it exits 2.
 """
 
 from __future__ import annotations

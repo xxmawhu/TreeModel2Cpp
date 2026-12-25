@@ -650,27 +650,21 @@ $ ldd model.so
 
 ## 发布与一致性门禁
 
-发布全部通过命令行/CI 完成，不依赖网页操作：
+发布通过命令行手动执行，不自动上传 PyPI（本地 post-commit 仅构建 wheel 并发布到 `/opt/lib/site-packages/`）：
 
 ```bash
-# 1) 校验版本/方法/ISA/文档/发布链一致性（也由 pre-commit、commit-hook、CI 调用）
+# 1) 校验版本/方法/ISA/文档/发布链一致性（也由 pre-commit、commit-hook 调用）
 python3 scripts/check_release_consistency.py
 
-# 2) 构建 sdist+wheel、校验归档内容并运行 twine check
+# 2) 构建 sdist+wheel、校验归档内容并运行 twine check（产物在 .var/dist/）
 python3 scripts/release.py build
 
-# 3) 发布到 PyPI（版本已存在则跳过；缺凭证时退出码 2，加 --allow-missing-credentials 记 BLOCKED 跳过）
+# 3) 需要手动上传 PyPI 时（当前不自动执行）：
 TWINE_USERNAME=__token__ TWINE_PASSWORD=<pypi-token> python3 scripts/release.py publish
-# 也可使用 ~/.pypirc，或一次完成 check+build+publish：
-python3 scripts/release.py release
-
-# 4) 推 tag 触发 GitHub Actions release workflow（Trusted Publishing / OIDC，无需网页操作业务逻辑）
-git tag v0.3.0 && git push origin v0.3.0
 ```
 
-- 本地每次 commit 的 post-commit hook 会调用 `scripts/release.py build` 并安装 wheel 到 `/opt/lib/site-packages/`，随后执行 `publish --allow-missing-credentials`：已发布版本自动跳过，缺少凭证时记录 `BLOCKED` 而不阻断提交。
-- `scripts/release.py` 在构建与上传前都会运行 `release_consistency`，保证 `pyproject.toml` 版本、`__version__`、方法/ISA 列表、CLI choices、README/docs 方法表、测试计数口径及发布链接线一致。
-- CI 见 `.github/workflows/ci.yml`（多 Python 版本 ruff/mypy/一致性/pytest）与 `.github/workflows/release.yml`（tag/workflow_dispatch 构建并发布 PyPI）。
+- `scripts/post-commit-hook.sh` 保持原有行为：构建 wheel、安装到 `/opt/lib/site-packages/`，不自动上传 PyPI。
+- `scripts/release.py` 在构建与上传前都会运行 `release_consistency`，保证 `pyproject.toml` 版本、`__version__`、方法/ISA 列表、CLI choices、README/docs 方法表、测试计数口径及发布链配置一致。
 
 ## 版本兼容性
 

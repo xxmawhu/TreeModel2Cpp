@@ -55,8 +55,6 @@ def _make_minimal_repo(dest: Path) -> None:
         "docs/OPTIMIZATION_HISTORY_AND_LIMITS.md",
         "scripts/commit-hook.sh",
         "scripts/post-commit-hook.sh",
-        ".github/workflows/ci.yml",
-        ".github/workflows/release.yml",
         "treemodel2cpp/__init__.py",
         "treemodel2cpp/types.py",
         "treemodel2cpp/core/auto_plan.py",
@@ -167,10 +165,6 @@ def test_version_drift_detected(tmp_path: Path) -> None:
                 (r / "docs/rules.md").read_text().replace("/opt/lib/site-packages", "x")
             ),
             "docs/rules.md missing release target",
-        ),
-        (
-            lambda r: (r / ".github/workflows/release.yml").unlink(),
-            "missing release wiring file",
         ),
     ],
 )
