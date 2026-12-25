@@ -247,13 +247,13 @@ g++ -std=c++17 -O3 -march=native -fopenmp -o main main.cpp
 | XGBoost | `num_boost_round=500, max_depth=6, eta=0.1, seed=42, min_child_weight=0, lambda=0` | 500 棵深度 6，平均叶数 23.27，fill=0.364，max k=33 |
 | LightGBM | `num_boost_round=500, max_depth=6, num_leaves=64, min_child_samples=20, min_sum_hessian_in_leaf=0, min_split_gain=0` | 499 棵深度 6 + 1 棵深度 5，平均叶数 17.82，fill=0.279，max k=23 |
 
-全部生产方法详细对比（含 `if_else`；`if_else` 用于小模型或核对生成代码，不参与 `auto` 候选，其 AWS 列未测；`auto` 为选型入口，构建期实测结果另见下表）。Zen3 列为本地实测（`if_else` 为同机同 flags 补充实测），AWS 列为同一模型在 Ice Lake 2 vCPU 空闲实例上 g++ 15.2.0 `-march=native` 的实测；`Zen3 相对最快` 为该模型内 p50 与该模型 Zen3 最快 p50 的比值：
+全部生产方法详细对比（含 `if_else`；`if_else` 用于小模型或核对生成代码，不参与 `auto` 候选，其 AWS 列未测；`auto` 为选型入口，构建期实测结果另见下表）。Zen3 列为本地实测（`if_else` 为同机同 flags 补充实测），AWS 列为同一模型在 Ice Lake 2 vCPU 空闲实例上 g++ 15.2.0 `-march=native` 的实测；`Zen3 相对最快` 为该模型内 p50 与该模型 Zen3 最快 p50 的比值。三模型 `soa` 行的 Zen3 数值与误差为 round7 向量叶累加实测（每模型 3 次独立脚本重复取中位数，误差为 100 样本口径），其余方法及 AWS 列为 round5/6 实测（AWS `soa` 未做向量叶重测）：
 
 | 模型 | 方法 | Zen3 p50/p99 (ns/tree) | AWS 原生 p50/p99 (ns/tree) | Zen3 相对最快 | `.rodata` (B) | 最大绝对误差 |
 |------|------|------------------------|----------------------------|---------------|---------------|--------------|
 | CatBoost | `branch_free` | 8.356 / 14.486 | 6.218 / 12.356 | 7.45x | 36,508 | 2.55e-06 |
 | CatBoost | `if_else` | 10.500 / 17.774 | — | 9.36x | 73,784 | 2.55e-06 |
-| CatBoost | `soa` | 5.090 / 5.632 | 6.728 / 7.012 | 4.54x | 285,760 | 9.95e-06 |
+| CatBoost | `soa` | 4.808 / 5.090 | 6.728 / 7.012 | 4.29x | 285,760 | 1.79e-06 |
 | CatBoost | `soa_dedup` | 2.546 / 2.704 | 3.224 / 3.276 | 2.27x | 143,308 | 9.95e-06 |
 | CatBoost | `soa_dedup_blend` | 2.384 / 2.504 | 2.144 / 2.194 | 2.12x | 141,968 | 9.95e-06 |
 | CatBoost | `oblivious_simd` | 3.146 / 3.326 | 2.144 / 2.174 | 2.80x | 151,872 | 2.79e-06 |
@@ -262,28 +262,28 @@ g++ -std=c++17 -O3 -march=native -fopenmp -o main main.cpp
 | CatBoost | `oblivious_hybrid_blend` | 1.482 / 1.584 | 1.256 / 1.274 | 1.32x | 141,920 | 2.79e-06 |
 | CatBoost | `oblivious_simd_blend_regroup` | 1.122 / 1.222 | 0.986 / 1.054 | 1.00x | 138,656 | 3.99e-06 |
 | CatBoost | `oblivious_hybrid_blend_regroup` | 1.122 / 1.222 | 0.986 / 1.056 | 1.00x | 138,656 | 3.99e-06 |
-| XGBoost | `branch_free` | 8.016 / 18.554 | 5.410 / 15.402 | 1.56x | 21,396 | 5.34e-05 |
-| XGBoost | `if_else` | 9.638 / 18.174 | — | 1.87x | 22,672 | 5.34e-05 |
-| XGBoost | `soa` | 5.150 / 5.950 | 6.662 / 6.926 | 1.00x | 285,760 | 1.91e-06 |
-| XGBoost | `soa_dedup` | 6.914 / 7.074 | 8.586 / 8.870 | 1.34x | 233,552 | 1.91e-06 |
-| XGBoost | `soa_dedup_blend` | 6.614 / 6.774 | 8.390 / 8.784 | 1.28x | 232,944 | 1.91e-06 |
+| XGBoost | `branch_free` | 8.016 / 18.554 | 5.410 / 15.402 | 1.65x | 21,396 | 5.34e-05 |
+| XGBoost | `if_else` | 9.638 / 18.174 | — | 1.99x | 22,672 | 5.34e-05 |
+| XGBoost | `soa` | 4.848 / 5.510 | 6.662 / 6.926 | 1.00x | 285,760 | 7.25e-05 |
+| XGBoost | `soa_dedup` | 6.914 / 7.074 | 8.586 / 8.870 | 1.43x | 233,552 | 1.91e-06 |
+| XGBoost | `soa_dedup_blend` | 6.614 / 6.774 | 8.390 / 8.784 | 1.36x | 232,944 | 1.91e-06 |
 | XGBoost | `oblivious_simd` | 不可用（max k=33 > 20） | — | — | — | — |
 | XGBoost | `oblivious_scalar` | 不可用（max k=33 > 20） | — | — | — | — |
-| XGBoost | `oblivious_hybrid` | 8.316 / 19.476 | 5.306 / 15.500 | 1.61x | 38,112 | 5.72e-05 |
-| XGBoost | `oblivious_hybrid_blend` | 8.076 / 19.136 | 5.252 / 15.188 | 1.57x | 38,112 | 5.72e-05 |
+| XGBoost | `oblivious_hybrid` | 8.316 / 19.476 | 5.306 / 15.500 | 1.72x | 38,112 | 5.72e-05 |
+| XGBoost | `oblivious_hybrid_blend` | 8.076 / 19.136 | 5.252 / 15.188 | 1.67x | 38,112 | 5.72e-05 |
 | XGBoost | `oblivious_simd_blend_regroup` | 不可用（max k=33 > 20） | — | — | — | — |
-| XGBoost | `oblivious_hybrid_blend_regroup` | 8.096 / 19.036 | 5.330 / 15.600 | 1.57x | 38,112 | 5.72e-05 |
-| LightGBM | `branch_free` | 14.546 / 19.236 | 14.614 / 20.492 | 2.85x | 35,332 | 1.10e-05 |
-| LightGBM | `if_else` | 17.872 / 24.806 | — | 3.50x | 40,312 | 1.10e-05 |
-| LightGBM | `soa` | 5.110 / 6.212 | 6.764 / 6.954 | 1.00x | 285,760 | 7.80e-05 |
-| LightGBM | `soa_dedup` | 6.814 / 6.972 | 8.720 / 9.022 | 1.33x | 221,184 | 7.80e-05 |
-| LightGBM | `soa_dedup_blend` | 6.552 / 6.914 | 8.370 / 8.748 | 1.28x | 222,016 | 7.80e-05 |
+| XGBoost | `oblivious_hybrid_blend_regroup` | 8.096 / 19.036 | 5.330 / 15.600 | 1.67x | 38,112 | 5.72e-05 |
+| LightGBM | `branch_free` | 14.546 / 19.236 | 14.614 / 20.492 | 2.98x | 35,332 | 1.10e-05 |
+| LightGBM | `if_else` | 17.872 / 24.806 | — | 3.65x | 40,312 | 1.10e-05 |
+| LightGBM | `soa` | 4.890 / 5.930 | 6.764 / 6.954 | 1.00x | 285,760 | 1.62e-05 |
+| LightGBM | `soa_dedup` | 6.814 / 6.972 | 8.720 / 9.022 | 1.39x | 221,184 | 7.80e-05 |
+| LightGBM | `soa_dedup_blend` | 6.552 / 6.914 | 8.370 / 8.748 | 1.34x | 222,016 | 7.80e-05 |
 | LightGBM | `oblivious_simd` | 不可用（max k=23 > 20） | — | — | — | — |
 | LightGBM | `oblivious_scalar` | 不可用（max k=23 > 20） | — | — | — | — |
-| LightGBM | `oblivious_hybrid` | 13.606 / 18.596 | 14.236 / 19.554 | 2.66x | 277,696 | 9.90e-06 |
-| LightGBM | `oblivious_hybrid_blend` | 13.986 / 18.596 | 14.304 / 20.438 | 2.74x | 277,856 | 9.90e-06 |
+| LightGBM | `oblivious_hybrid` | 13.606 / 18.596 | 14.236 / 19.554 | 2.78x | 277,696 | 9.90e-06 |
+| LightGBM | `oblivious_hybrid_blend` | 13.986 / 18.596 | 14.304 / 20.438 | 2.86x | 277,856 | 9.90e-06 |
 | LightGBM | `oblivious_simd_blend_regroup` | 不可用（max k=23 > 20） | — | — | — | — |
-| LightGBM | `oblivious_hybrid_blend_regroup` | 13.624 / 18.134 | 14.332 / 19.722 | 2.67x | 277,888 | 9.90e-06 |
+| LightGBM | `oblivious_hybrid_blend_regroup` | 13.624 / 18.134 | 14.332 / 19.722 | 2.79x | 277,888 | 9.90e-06 |
 
 方法选用建议（依据上表与模型结构；先查表 17 的四个量：填充率、对称度、`d1_share`、max k）：
 
@@ -291,13 +291,13 @@ g++ -std=c++17 -O3 -march=native -fopenmp -o main main.cpp
 |------|----------|--------|------------|
 | 能在目标机跑构建期微基准（默认） | — | `auto` | 旧配置最大遗憾 1.006；深度 6 在旧填充率护栏下遗憾 1.56/2.66，修改护栏后 E7 重跑为 CatBoost 1.000、XGBoost 0.996、LightGBM 1.000 |
 | 对称树、全部树同 k≤20、填充率接近 1、float32+AVX2 | 填充率、max k、对称度 | `oblivious_simd_blend_regroup`；k 混合用 `oblivious_hybrid_blend_regroup` | Zen3 1.122/1.222、Ice Lake 0.986/1.054；只读 138,656 B；`oblivious_hybrid_blend` 慢 1.32x，`soa_dedup_blend` 慢 2.1x |
-| 非对称树、最大深度≤8、填充率<0.5、float32+AVX2 | 填充率、最大深度 | `auto`（改护栏后候选含 `soa` 并在构建期微基准选中）；`max_depth>8` 且填充率<0.5 时 `auto` 不选 `soa`，须显式传 `method="soa"` | XGBoost Zen3 5.150/5.950、LightGBM 5.110/6.212；旧护栏下未选 `soa` 的代价为 1.56 与 2.66 倍（现已消除） |
+| 非对称树、最大深度≤8、填充率<0.5、float32+AVX2 | 填充率、最大深度 | `auto`（改护栏后候选含 `soa` 并在构建期微基准选中）；`max_depth>8` 且填充率<0.5 时 `auto` 不选 `soa`，须显式传 `method="soa"` | XGBoost Zen3 4.848/5.510、LightGBM 4.890/5.930；旧护栏下未选 `soa` 的代价为 1.56 与 2.66 倍（现已消除） |
 | 非对称树、填充率≥0.5、最大深度≤12 | 填充率、`d1_share`、对称度 | `auto`（候选含 `soa` 与去重方法） | 表 17 判据与上表实测 |
 | 需要 SoA 兼容路径且树高度对称 | `d1_share`、对称度、填充率 | `soa_dedup_blend` | CatBoost Zen3 2.384/2.504、AWS 2.144/2.194，仍慢于 `blend_regroup` 约 2.1 倍；XGBoost/LightGBM 上 `soa_dedup*` 慢于 `soa` |
 | 误差要求严于 1e-5 | 误差门限 | 任意方法加 `accum_double=True` | 误差 8.444e-8，延迟增加 5%~10% |
 | 标量目标（无 AVX2） | `target_isa` | `auto`：CatBoost 选 `oblivious_scalar`，XGBoost/LightGBM 选 `oblivious_hybrid` | CatBoost `oblivious_scalar` 3.308/5.890（`branch_free` 8.856/15.030）；XGBoost `oblivious_hybrid` 8.214/19.876（`branch_free` 8.274/20.018）；LightGBM `oblivious_hybrid` 14.186/19.616（`branch_free` 15.710/22.282）；XGBoost/LightGBM 的 max k>20 无 `oblivious_scalar` |
-| 只读体积或 I-cache 受限 | 体积预算 | `branch_free` | CatBoost 36,508 B、XGBoost 21,396 B、LightGBM 35,332 B；延迟非最低（CatBoost 为最快 7.45x，LightGBM 为 `soa` 2.85x）；无 LUT 且任意深度可用 |
-| p99 尾延迟敏感或需跨 CPU 稳定 | 尾延迟要求 | `soa`；CatBoost 选 `oblivious_simd_blend_regroup` | XGBoost p99 Zen3 5.950、AWS 6.926；LightGBM p99 Zen3 6.212、AWS 6.954；CatBoost 最快方法 p99 1.222/1.054 最低 |
+| 只读体积或 I-cache 受限 | 体积预算 | `branch_free` | CatBoost 36,508 B、XGBoost 21,396 B、LightGBM 35,332 B；延迟非最低（CatBoost 为最快 7.45x，LightGBM 为 `soa` 2.98x）；无 LUT 且任意深度可用 |
+| p99 尾延迟敏感或需跨 CPU 稳定 | 尾延迟要求 | `soa`；CatBoost 选 `oblivious_simd_blend_regroup` | XGBoost p99 Zen3 5.510、AWS 6.926；LightGBM p99 Zen3 5.930、AWS 6.954；CatBoost 最快方法 p99 1.222/1.054 最低 |
 
 `auto` 构建期选型实测（Zen3，E7 深度 6 重跑；`analyze_auto_selection(model)`）：
 
@@ -415,6 +415,7 @@ ymm16 未快于 ymm8（CatBoost 0.998 vs 0.986），三种宽度基本持平；1
 
 - 消融（CatBoost `blend_regroup` 基线 1.122/1.582）：索引换常数 0.620（降 44.7%）、LUT 换常数保留 gather 1.062（降 39.7%）、特征换常数 0.760（降 32.3%）、去 gather 常量累加 0.640；以 `objdump -d --no-show-raw-insn` 重测基线对象共 4,140 条（向量 3,141 / 非向量 999），旧 5,678/2,537 来自 raw-byte 误计数已纠正；999 条非向量构成：主路径 906（`movslq` 463、`add` 348、`sub` 58、`mov` 28、`movabs` 6、`shl` 2、`xor` 1）、前置 20、收尾 73。当前索引已在向量域累加（`vpor`/`vpand`、无 `vmovmskps` 标量移位）。两层合并索引 1.082 但 p99 2.244 退化，不接入；组间交错 1.122 无收益；LUT gather 三变体 p50 1.162~1.222 均慢于现状，保留现状。
 - 向量叶累加已产品化（float32 + SIMD 且 `accum_double=False`）：AVX2 用 `_mm256_i32gather_ps` + `_mm256_add_ps` + `_mm_hadd_ps`，AVX-512 用 `_mm512_i32gather_ps` + `_mm512_add_ps` + `_mm512_reduce_add_ps`；CatBoost 500 树 depth=6 三次重复 p50 1.002/1.002/1.002、p99 1.122、最大绝对误差 1.353e-6、`n_gt_1e4=0`，对象指令 2,447 条（向量 2,357 / 非向量 90，`vgatherdps` 62、`vaddps` 63、`vaddss` 5）；`accum_double=True` 与 double 仍走标量路径。实测 500 条 `vaddss` 分布在多个部分和/目的寄存器（非单条 500 步依赖链）。
+- `soa` 路径向量叶累加已产品化（float32 且 `accum_double=False`，`SoaNoPadGenerator`）：每 8 树组一次 `_mm256_i32gather_ps` + `_mm256_add_ps` 累加到向量累加器、末尾一次水平求和，尾部不足 8 树走标量；`accum_double=True` 与 `float_type="double"` 保持标量。Zen3 3 次独立脚本重复中位数：XGBoost 5.148/6.712→4.848/5.510（-5.8%，误差 1.91e-6→7.25e-5）、LightGBM 5.330/6.712→4.890/5.930（-8.3%，误差 7.80e-5→1.62e-5）、CatBoost 5.030/5.370→4.808/5.090（-4.4%，误差 9.95e-6→1.79e-6），全部 `n_gt_1e4=0`；569 样本最大误差 XGBoost 7.63e-5、LightGBM 1.72e-5、CatBoost 1.24e-5。对象总指令 XGBoost 811→798、LightGBM 826→813、CatBoost 811→798，但非向量指令未下降（477→480、491→493、480→482，尾部标量循环新增 `cltq` 14 条），`vaddss` 12→0、`addps` 0→2。
 - 标量部分和与 insert 变体均劣于基线（`acc_scalar_partial2/4/lane8` 1.182/1.282/1.242，`acc_vec_insert1/4` 1.202/1.242）；direct broadcast 组合（`acc_gather_direct1/4`）p50 同为 1.002，无额外收益。寄存器常驻预广播 `reg_direct_bcast`（按层 1~2 特征向量临时驻留，16 个 ymm 全占用）p50 1.062、最大误差 3.992e-6、非向量 995（-4）、栈操作数 804→704、总指令 4,258（向量 3,263、`vbroadcastss` 43），单独满足「标量指令下降且 p50<1.122」；与向量叶累加组合无额外 p50 收益，故未接入生成器。
 - 局部搜索/ILS 重分组：mean d 2.457→2.320（未达 <2.0 判据）、blend 操作 542→491、p50 1.062，判据未达，贪心重分组已接近局部最优，停止该方向。LUT 跨树交织布局 p50 1.162（>1.122）、误差 3.992e-6 不变；gather 边际成本由基线 1.062−0.640=0.422 降至交织后 1.002−0.640=0.362（降 14.2%，86% 留存），成本主要来自 gather 微码与端口而非缓存行，停止 LUT 布局方向。
 - 树组静态统计：16 树组 mean d=3.946（>3.3 阈值）、per-tree blend 1.096；32 树组 mean d=6.467、per-tree blend 0.986，但布码与寄存器压力无收益，不实现。相同结构树对 5,758/124,750=4.62%（<10%）、死层 0/3,000=0%（前提：breast_cancer 全样本、值域有界），不实现。Q24 决策翻转 1/1,707,000 且 int32 溢出值 63,277，Q16 翻转 202/1,707,000（trunc 189），不实现。叶值压缩 + popcount rank 不实现（只读 285,760 B 在 L2 内，收益有限），保留为硬预算时备选。
@@ -483,7 +484,7 @@ python3 tools/evaluate_blend_regroup.py \
 覆盖范围：
 
 - 模型与场景：CatBoost/XGBoost/LightGBM 各 500 棵树深度 6；CatBoost 深度 4/6/8/10、XGBoost 深度 4/6/8、LightGBM depth=6 num_leaves 15/31/63；合成 CatBoost 特征池 2~32。
-- 方法：主表 10 个生产方法 + `if_else`，以及 `auto` 构建期选型；覆盖 SIMD/标量、LUT/hybrid、blend/regroup、SoA/dedup；跨样本 `cross_sample_simd` 覆盖 AVX2/AVX-512 生成、混合深度、比较语义、base_score、尾样本与 `.so` 批量 C ABI。
+- 方法：主表 10 个生产方法 + `if_else`，以及 `auto` 构建期选型；覆盖 SIMD/标量、LUT/hybrid、blend/regroup、SoA/dedup；SoA 向量叶累加由 `tests/test_soa_vector_leaf.py` 覆盖 8/9/12/17 树（含尾部标量）、strict_lt、base_score、gather 指令形态、`accum_double` 与 double 标量保持；跨样本 `cross_sample_simd` 覆盖 AVX2/AVX-512 生成、混合深度、比较语义、base_score、尾样本与 `.so` 批量 C ABI。
 - 硬件与编译：Zen3（AVX2，g++ 13.3.0）与 Ice Lake 2 vCPU（g++ 15.2.0，AVX2 编译/原生/AVX-512 16 通道，含跨样本 16 样本通道）；每个配置报告 p50/p99、`.rodata`、最大绝对误差与 `n_gt_1e4`。
 - 正确性：已测组合 `n_gt_1e4=0`；569 测试样本 max 8.73e-5、99.9 分位 8.33e-5，10,000 压力样本 max 8.50e-5、99.9 分位 7.61e-5；`accum_double=True` 误差 8.44e-8。单元测试覆盖与通过状态以 `pytest tests/` 及 CI 实测为准（不同模型库版本的可运行用例数不同，本文不写死数量）。
 

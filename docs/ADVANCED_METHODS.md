@@ -53,7 +53,7 @@ treemodel2cpp 通过少量参数控制代码生成。`method` 决定生成哪种
 - `oblivious_simd*` 要求全部树同 k，或 padded LUT 字节在预算内；混合 k 请使用 `oblivious_hybrid*`。
 - `oblivious_hybrid*` 与 `soa_dedup*` 的 LUT/内存预算、深度、去重护栏由 `auto` 静态判定；显式方法需自行确认模型满足条件。
 - `blend_regroup` 方法只改变 float32 求和顺序，不保证逐位一致；需要逐位一致时使用非 regroup 方法。
-- float32 + SIMD 且 `accum_double=False` 时，SIMD LUT 生成路径（`oblivious_simd*`、`oblivious_hybrid*` 的 SIMD/blend/regroup 变体）用向量寄存器做叶值累加：每树组一次 `i32gather` 取 8/16 lane 叶值、`addps` 累加到向量累加器、末尾一次水平求和；`accum_double=True` 或 `float_type="double"` 仍走标量累加。深度 6 CatBoost 实测 p50 由 1.122 降至 1.002 ns/tree、最大绝对误差 1.353e-6、`n_gt_1e4=0`。
+- float32 + SIMD 且 `accum_double=False` 时，SIMD LUT 生成路径（`oblivious_simd*`、`oblivious_hybrid*` 的 SIMD/blend/regroup 变体）与 `soa` 路径用向量寄存器做叶值累加：每树组一次 `i32gather` 取 8/16 lane 叶值、`addps` 累加到向量累加器、末尾一次水平求和；`accum_double=True` 或 `float_type="double"` 仍走标量累加。深度 6 CatBoost 实测 p50：`oblivious_simd_blend_regroup` 由 1.122 降至 1.002 ns/tree、最大绝对误差 1.353e-6；`soa` 三模型 p50 降 4.4%~8.3%（如 XGBoost 5.148→4.848），569 样本最大绝对误差 XGBoost 7.63e-5；全部 `n_gt_1e4=0`。
 - 命令行等价参数：`python3 model2so.py --modelpath MODEL --savepath OUT.so --method METHOD --target_isa ISA --float_type TYPE`。
 
 ## auto 选择流程

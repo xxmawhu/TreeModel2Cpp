@@ -275,18 +275,54 @@ class SoaNoPadGenerator(Generator):
             lines.append("    }")
             lines.append("")
 
-        # Leaf sum — scalar (compiler-friendly, good with -Ofast)
+        # Leaf sum: 8-tree vector gather + addps (float32, accum_double=False).
+        # Background: round7 issue 59c8b463 asked whether soa still sums leaves
+        # scalar per tree; CatBoost vector leaf accumulation cut p50 from 1.122
+        # to 1.002 ns/tree by replacing scalar lane extraction/summation with
+        # one gather + addps per 8-tree group and one final horizontal sum.
+        # float_type=double and accum_double=True keep the scalar loop so the
+        # float32 gather never changes the accumulator precision contract.
         init_val = _ff(self.base_score) if self.base_score != 0.0 else f"0.0{sfx}"
         if self.accum_double:
             init_val = f"static_cast<double>({init_val})"
         lines.append(f"    {rt} sum = {init_val};")
-        lines.append("    for (int t = 0; t < N_TREES; t++)")
-        if self.accum_double:
+        vector_leaf = ft == "float" and not self.accum_double
+        if vector_leaf:
+            lane_stride = ", ".join(str(i * n_leaves) for i in range(8))
+            lines.append("    __m256 accv = _mm256_setzero_ps();")
+            lines.append("    int t = 0;")
+            lines.append("    for (; t + 7 < N_TREES; t += 8) {")
             lines.append(
-                "        sum += static_cast<double>(lv[t*N_LEAVES + nodes[t] - (N_LEAVES - 1)]);"
+                "        __m256i leaf_idx = _mm256_sub_epi32("
+                "_mm256_load_si256((__m256i*)(nodes + t)), "
+                f"_mm256_set1_epi32({n_leaves - 1}));"
             )
-        else:
+            lines.append(
+                f"        __m256i offs = _mm256_add_epi32(leaf_idx, _mm256_setr_epi32({lane_stride}));"
+            )
+            lines.append(
+                "        __m256 lv_vec = _mm256_i32gather_ps(lv + t * N_LEAVES, offs, 4);"
+            )
+            lines.append("        accv = _mm256_add_ps(accv, lv_vec);")
+            lines.append("    }")
+            lines.append("    __m128 lo = _mm256_castps256_ps128(accv);")
+            lines.append("    __m128 hi = _mm256_extractf128_ps(accv, 1);")
+            lines.append("    __m128 s = _mm_add_ps(lo, hi);")
+            lines.append("    s = _mm_hadd_ps(s, s);")
+            lines.append("    s = _mm_hadd_ps(s, s);")
+            lines.append("    sum += _mm_cvtss_f32(s);")
+            lines.append("    for (; t < N_TREES; t++)")
             lines.append("        sum += lv[t*N_LEAVES + nodes[t] - (N_LEAVES - 1)];")
+        else:
+            lines.append("    for (int t = 0; t < N_TREES; t++)")
+            if self.accum_double:
+                lines.append(
+                    "        sum += static_cast<double>(lv[t*N_LEAVES + nodes[t] - (N_LEAVES - 1)]);"
+                )
+            else:
+                lines.append(
+                    "        sum += lv[t*N_LEAVES + nodes[t] - (N_LEAVES - 1)];"
+                )
         lines.append("    return sum;")
         lines.append("}")
         lines.append("")
