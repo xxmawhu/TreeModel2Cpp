@@ -164,6 +164,48 @@ def test_oblivious_simd_blend_regroup_prediction_and_blends(tmp_path: Path) -> N
     )
 
 
+@pytest.mark.parametrize("feature_mode", ["gather", "blend", "blend_regroup"])
+def test_vector_leaf_accumulation_generated_and_exact(
+    tmp_path: Path, feature_mode: str
+) -> None:
+    """Float32 SIMD groups accumulate leaf values in vector registers.
+
+    Round-6 issue f7be802e/F7 verified that replacing 500 scalar ``vaddss``
+    with one ``i32gather`` + ``vaddps`` per group removes the scalar add
+    chain.  The generated header must use vector leaf gather/accumulate for
+    float32 and keep the double scalar path for ``accum_double``.
+    """
+    trees = [_grouped_layer_tree(i, 3) for i in range(20)]
+    rng = np.random.default_rng(29)
+    samples = rng.normal(size=(20, 4)).astype(np.float32)
+    expected = np.array(
+        [sum(predict_original_scalar(t, row) for t in trees) for row in samples],
+        dtype=np.float32,
+    )
+    header = tmp_path / f"vec_leaf_{feature_mode}.hpp"
+    ObliviousSimdGenerator(
+        namespace="vec_leaf",
+        feature_mode=feature_mode,
+    ).generate(trees, header)
+    text = header.read_text()
+    assert "_mm256_i32gather_ps(gl, offs, 4)" in text
+    assert "_mm256_add_ps(accv, lv)" in text
+    assert "_mm_hadd_ps" in text
+    assert "gl[0 * 8 + ii[0]]" not in text
+    _compile_and_check(tmp_path, header, samples, expected, namespace="vec_leaf")
+
+    double_header = tmp_path / f"vec_leaf_double_{feature_mode}.hpp"
+    ObliviousSimdGenerator(
+        namespace="vec_leaf_double",
+        feature_mode=feature_mode,
+        accum_double=True,
+    ).generate(trees, double_header)
+    double_text = double_header.read_text()
+    assert "inline double predict(" in double_text
+    assert "_mm256_i32gather_ps(gl, offs, 4)" not in double_text
+    assert "(double)gl[" in double_text
+
+
 def test_oblivious_simd_blend_regroup_mixed_depth(tmp_path: Path) -> None:
     trees = [_grouped_layer_tree(i, 3) for i in range(9)]
     trees.append(_grouped_layer_tree(9, 2))
@@ -197,6 +239,8 @@ def test_avx512_blend_regroup_header_compiles(tmp_path: Path) -> None:
     text = header.read_text()
     assert "__m512" in text
     assert "_mm512_mask_blend_ps" in text
+    assert "_mm512_i32gather_ps(offs, gl, 4)" in text
+    assert "_mm512_reduce_add_ps(accv)" in text
     assert "AVX-512F 16-lane" in text
     result = subprocess.run(
         [

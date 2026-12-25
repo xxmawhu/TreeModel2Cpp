@@ -412,7 +412,7 @@ AWS 表 25 空闲口径 p99：CatBoost `oblivious_simd_blend_regroup` 1.044、`o
 
 #### 其他已排除方向与消融结论
 
-- **消融与指令计数（E 后续，CatBoost 500 树 `oblivious_simd_blend_regroup` 基线 1.122/1.582）**：索引换常数 0.620/0.702（p50 降 44.7%，未达 50% 阈值）；LUT 值换常数但保留 gather 1.062/1.644（降 39.7%，达到 ≥30% 阈值，说明 LUT 布局仍有空间）；特征向量换常数 0.760/1.002（降 32.3%，达到 ≥30% 阈值，说明扩大树组或减少 distinct 特征有方向价值）；去掉 gather 改常量累加 0.640/0.680；只读字节与常量累加 11,684 B。objdump 内层循环基线共 5,678 条（向量 3,141 / 标量 2,537；`vblendvps` 538、`vcmp` 281、`vpor` 258、`vpand` 285、`vaddss` 500、`vmovss` 61、`vgather` 0），四条约束下无单一占比 ≥50% 的瓶颈，主因是索引链与特征供给共同构成。
+- **消融与指令计数（E 后续，CatBoost 500 树 `oblivious_simd_blend_regroup` 基线 1.122/1.582）**：索引换常数 0.620/0.702（p50 降 44.7%，未达 50% 阈值）；LUT 值换常数但保留 gather 1.062/1.644（降 39.7%，达到 ≥30% 阈值，说明 LUT 布局仍有空间）；特征向量换常数 0.760/1.002（降 32.3%，达到 ≥30% 阈值，说明扩大树组或减少 distinct 特征有方向价值）；去掉 gather 改常量累加 0.640/0.680；只读字节与常量累加 11,684 B。以 `objdump -d --no-show-raw-insn` 重测基线对象共 4,140 条（向量 3,141 / 非向量 999），旧 5,678/2,537 来自 raw-byte 误计数已纠正；999 条非向量构成：主路径 906（`movslq` 463、`add` 348、`sub` 58、`mov` 28、`movabs` 6、`shl` 2、`xor` 1）、前置 20（`push` 6、`mov` 4、`lea` 2、`add` 2、`and/sub/xor/xchg/cmp/jne` 各 1）、收尾 73（`or` 16、`seta` 13、`xor` 12、`shl` 7、`pop` 6、`add` 4、`cltq` 4、`mov/lea/sub` 各 2、`movslq/jne/ret/call/data16` 各 1）；四条约束下无单一占比 ≥50% 的瓶颈，主因是索引链与特征供给共同构成。
 - **LUT gather 三变体**：`vgatherdps` 1.222/1.364、8 标量 load + insert 1.222/1.622、4 `vinsertps` + 4 load 1.162/1.302，三者 p50 均高于现状 1.122，且误差 3.27e-6 与现状 3.99e-6 不同（求和顺序/指令差异），不接入；objdump 分别 `vgather=62`、`vinsertps=248`、`vinsertps=372/vmovss=505`。
 - **索引链优化**：当前 blend 每层循环已把索引累加保持在向量域（`vpor`/`vpand`，objdump 无 `vmovmskps` 标量移位）。方案一「向量域索引累加 + 阈值向量预载」实测 p50 1.122、p99 1.484，无收益；方案二「两层合并索引」p50 1.082 但 p99 2.244 退化，不接入。组间交错 `interleave2` p50 1.122/p99 1.624 无收益。
 - **16/32 树组静态统计**：16 树组 mean d=3.946、p50=4、p90=7、max=11，per-tree blend 次数 1.096（8 树组 1.084）；32 树组 mean d=6.467、p50=6、p90=12、max=15，per-tree blend 0.984。判据 d_16 明显低于 3.3 且 p50 低于 1.122 才接入，实测 d_16 高于阈值、未实现。
@@ -527,6 +527,49 @@ AWS 全部组合 `n_gt_1e4=0`，`max_abs_err` 与本地一致（1.91e-6~7.80e-5�
 
 判读：ymm16 未快于 ymm8（CatBoost 0.998 对 0.986，p50 区间 0.996~0.998 对 0.982~0.992），三种宽度基本持平或 zmm16 更慢；16 树组本身不带来收益，瓶颈在每树工作量与索引链而非 lane 宽度。`auto` 在 AVX-512 机器上仍选 8 通道 ymm，不启用 16 树组。本地 `lscpu` 与 AWS `lscpu` 关键字段见“重复区间、兄弟核条件与误差扩展”。
 
+#### 深度 6 指令级与分组/布局后续实验（round6）
+
+基准为 CatBoost 500 树 depth=6 `oblivious_simd_blend_regroup`（Zen3，空闲物理核 CPU52/56，g++ 13.3.0，`-O3 -march=native -mavx2 -fno-omit-frame-pointer`，每变体 3 次独立重复取中位数；误差为 569 样本最大绝对误差与 `n_gt_1e4`）。
+
+**基线指令与 vaddss 依赖结构**：基线 p50/p99 1.122/1.222、误差 3.992e-6、`n_gt_1e4=0`；对象 4,140 条（向量 3,141 / 非向量 999，栈操作数 804）。999 条非向量在主路径 906、前置 20、收尾 73（分类见上节）；标量指令走整数端口，与向量端口独立。500 条 `vaddss` 的目的寄存器为 `%xmm13:118、%xmm14:86、%xmm12:78、%xmm11:46、%xmm10:36、%xmm9:29、%xmm8:29、%xmm7:28、%xmm3:14` 等，分布在多个部分和/目的地寄存器，不是单累加器 500 步串行依赖链；因此拆更多标量部分和不构成收益来源（实测反而变慢）。
+
+**向量叶累加（已产品化）**：float32 + SIMD 且 `accum_double=False` 时，`oblivious_simd*`/`oblivious_hybrid*` 的 gather/blend/blend_regroup 路径改为每树组一次向量叶值 gather（AVX2 `_mm256_i32gather_ps` / AVX-512 `_mm512_i32gather_ps`）+ `_mm256_add_ps`/`_mm512_add_ps` 累加，末尾一次水平求和（AVX2 `_mm_hadd_ps` / AVX-512 `_mm512_reduce_add_ps`）；`accum_double=True` 与 `float_type="double"` 保持标量累加。产品化后 CatBoost 500 树 depth=6 三次重复 p50 1.002/1.002/1.002、p99 1.122、误差 1.353e-6、`n_gt_1e4=0`，对象指令 2,447 条（向量 2,357 / 非向量 90，`vgatherdps` 62、`vaddps` 63、`vaddss` 5）；gather/blend/blend_regroup 三路径均有生成代码数值精确性单测。
+
+| 变体 | p50 中位 (ns/tree) | p99 中位 | 最大绝对误差 | 总指令 | 向量/非向量 | 判读 |
+|------|--------------------|----------|--------------|--------|-------------|------|
+| 基线（标量叶累加） | 1.122 | 1.222 | 3.992e-6 | 4,140 | 3,141/999 | 基线 |
+| `acc_vec_gather1` | 1.002 | 1.122 | 1.353e-6 | 2,447 | 2,357/90 | 满足判据，已产品化 |
+| `acc_vec_gather4` | 1.002 | 1.122 | 1.131e-6 | 2,474 | 2,384/90 | 与 1 累加器持平，无额外收益 |
+| `acc_vec_insert1/4` | 1.202/1.242 | 1.302/1.342 | 1.353e-6/1.131e-6 | 4,334/4,384 | 3,314/1,020、3,360/1,024 | 标量 insert 供给劣于基线 |
+| `acc_scalar_partial2/4` | 1.182/1.282 | 1.302/1.384 | 2.867e-6/3.230e-6 | 4,345/4,704 | 3,330/1,015、3,685/1,019 | 标量部分和劣于基线 |
+| `acc_scalar_lane8` | 1.242 | 1.344 | 1.694e-6 | 4,586 | 3,603/983 | 劣于基线 |
+| `reg_direct_bcast` | 1.062 | 1.162 | 3.992e-6 | 4,258 | 3,263/995 | 非向量 -4、p50<1.122，单独达标 |
+| `acc_gather_direct1/4` | 1.002/1.002 | 1.122/1.122 | 1.353e-6/1.131e-6 | 2,557/2,598 | 2,456/101、2,497/101 | 叠加 direct broadcast 无额外 p50 收益 |
+
+**寄存器预算与按层直接广播**：`reg_direct_bcast` 把每层特征向量改为现场 `vbroadcastss`（`vbroadcastss` 14→43），不再预先把 30 个特征×8 lane 写入栈（栈操作数 804→704），objdump 显示 `%ymm0`~`%ymm15` 共 16 个 ymm 全部被使用：
+
+| 资源 | 预算 | 实测与说明 |
+|------|------|------------|
+| 累加器、索引、常量 | 累加器 1、索引 1、掩码/零常量 1~2 | 索引与累加跨层全程占用，16 ymm 无空闲 |
+| 每层特征向量 | 每层 1~2 个（重分组后 mean d≈2.3，单层当场生成，用完释放） | 只驻留当前层；整组 6 层×d 个特征向量放不下 |
+| 比较/阈值/gather 临时 | 阈值 1、比较掩码 1、临时 1~2 | 固定处于比较与位掩码路径 |
+| 结论 | 按层重排可让每层 1~2 特征向量寄存器化 | 非向量降至 995（-4）且 p50 1.062<1.122；与向量叶累加组合 p50 同为 1.002，无额外收益，不接入生成器 |
+
+**分组顺序局部搜索/ILS**：在保持 8 树组下用局部搜索/ILS 优化分组顺序，CatBoost depth=6 的 mean d 由 2.457 降至 2.320（per-tree blend 1.084→0.990，blend 操作 542→491），但未达判据 mean d<2.0；p50 1.062/p99 1.342（误差 1.967e-6）。贪心重分组已接近该规模局部最优，停止该方向。早期 `group_ils` 误差 11.897 来自重排映射缺陷，已修正后取 `group_ils_fixed` 数据。
+
+**LUT 跨树交织布局与 gather 成本判别**：按索引跨树交织（同一索引 8 树叶值连续）全量变体 p50 1.162/p99 1.222（慢于基线 1.122），误差 3.992e-6 不变，指令 4,256（向量 3,185 / 非向量 1,071，栈 867）。交织前后去掉叶查找消融：
+
+| 变体 | p50 (ns/tree) | 总指令 | 说明 |
+|------|---------------|--------|------|
+| 基线去掉叶查找 | 0.640 | 2,135 | 常量累加，无 gather |
+| 基线保留 gather | 1.062 | 2,671 | 原布局 gather |
+| 交织去掉叶查找 | 0.640 | 2,135 | 常量累加，无 gather |
+| 交织保留 gather | 1.002 | 2,733 | 跨树交织 gather |
+
+gather 边际成本由基线 1.062−0.640=0.422 降至交织后 1.002−0.640=0.362，仅降 14.2%，86% 仍留存；全量交织变体还因地址偏移计算变慢（1.162）。说明 gather 成本主要来自 gather 微码与端口占用而非缓存行数，LUT 布局方向停止，接受现有 `vgatherdps` 形式。
+
+**跨样本 16 样本通道深度拐点（BLOCKED）**：depth 6 与 depth 10 两端已有 AWS Ice Lake 数据，depth 8/12 中间点需同一 AVX-512 机器补测；AWS 实例 `ubuntu@3.115.14.3` 已关机且本机无 aws CLI/控制凭据，本地 Zen3 无 AVX-512。本地已对生成的 depth 8/12 跨样本 16 通道头文件做语法/指令集编译校验（`g++ -std=c++17 -O3 -mavx512f -mavx512vl`）：两份头文件均编译通过且目标对象各含 12 处 `zmm` 指令；性能未测，当前「depth≥10 且批量≥16」建议为暂定，待补测 depth 8/12 后按拐点更新。
+
 ## 当前 auto 选型逻辑
 
 1. 静态护栏计算 LUT k 直方图、累积字节、`padded_simd_lut_bytes`、SoA 填充率与深度、层去重统计（`d1_share`/`symmetry_score`/`estimated_dedup_bytes`）。
@@ -547,7 +590,7 @@ AWS 全部组合 `n_gt_1e4=0`，`max_abs_err` 与本地一致（1.91e-6~7.80e-5�
 
 1. **硬件与并发干扰**：上述绝对延迟只在所列 CPU/绑核/兄弟核负载下成立。SMT 兄弟核繁忙会让 max 尾延迟放大一个数量级；性能对比必须固定 CPU、记录 governor 与兄弟核 busy fraction。
 2. **权限与硬件性能计数器限制**：本机 Zen3 `perf_event_paranoid=4` 且 `scaling_governor`、`smt/control` 不可写；AWS 目标机 root 可将 `perf_event_paranoid` 设为 `-1` 并实际开关 SMT（SMT 开/关 p50/p99 无显著差异，见阶段 6），但 Nitro 实例不暴露 CPU PMU 设备，`perf stat` 硬件事件仍报 `No supported events`，因此仍不能声称 L1/L2 miss/分支计数器结论。本地 performance 调频 (c) 与本地关闭 SMT (b) 仍缺权限，目标机无 cpufreq 目录。
-3. **AVX-512**：本机 Zen3 无 AVX-512；AWS Xeon Platinum 8375C（Ice Lake）已完成 16 通道单样本树组生成器的数值与性能验证（误差门限内、`n_gt_1e4=0`）。深度 6 模型上 16 通道不优于 8 通道：CatBoost 慢 1.01x~1.15x，XGBoost 与 LightGBM 在 0.99x~1.01x 内；`auto` 因此选 8 通道，16 通道仅显式 `target_isa="avx512"` 启用。跨样本 8/16 样本通道已产品化为显式 `method="cross_sample_simd"`（`predict_batch_cols` 列主序批量接口）：AWS Ice Lake 实测 depth 6 批量≥16 时 16 通道比 8 通道慢 7%~11%（批量 1 差异 <1%），depth 10 批量≥16 时快 1.42~1.54x；不进入 `auto`，16 通道需显式 `target_isa="avx512"`。
+3. **AVX-512**：本机 Zen3 无 AVX-512；AWS Xeon Platinum 8375C（Ice Lake）已完成 16 通道单样本树组生成器的数值与性能验证（误差门限内、`n_gt_1e4=0`）。深度 6 模型上 16 通道不优于 8 通道：CatBoost 慢 1.01x~1.15x，XGBoost 与 LightGBM 在 0.99x~1.01x 内；`auto` 因此选 8 通道，16 通道仅显式 `target_isa="avx512"` 启用。跨样本 8/16 样本通道已产品化为显式 `method="cross_sample_simd"`（`predict_batch_cols` 列主序批量接口）：AWS Ice Lake 实测 depth 6 批量≥16 时 16 通道比 8 通道慢 7%~11%（批量 1 差异 <1%），depth 10 批量≥16 时快 1.42~1.54x；depth 8/12 中间拐点数据 BLOCKED（AWS 实例已关机且本机无 AVX-512；本地 `-mavx512f -mavx512vl` 编译校验通过、性能未测），当前建议为暂定；不进入 `auto`，16 通道需显式 `target_isa="avx512"`。
 4. **方法适用边界**：
    - `soa` / `soa_dedup` / `soa_dedup_blend` 仅 float32 + SIMD 目标（AVX2 或显式 AVX-512），且 `depth<=12`；旧配置 LightGBM 未设 `max_depth` 时实际 depth 15 不满足，但设 `max_depth=6` 后 depth 满足、SoA 可运行并为深度 6 三模型中该模型最快（填充率 0.279，按 `max_depth≤8` 豁免填充率下限、补齐后叶数组 128,000 B ≤ 预算，现已进入 auto 候选并在 E7 中被选中）。
    - LightGBM compact 去重路径是标量 per-tree，无 SIMD feature supply，故 `soa_dedup_blend` 不可用。
@@ -556,7 +599,7 @@ AWS 全部组合 `n_gt_1e4=0`，`max_abs_err` 与本地一致（1.91e-6~7.80e-5�
    - `soa_dedup` 的叶表按最大深度补齐，深度大或树多时内存上升；已用 `estimated_dedup_bytes` 做预算门禁，但估算与实际编译产物可能有<5% 偏差，最终以 `.rodata` 实测为准。
 5. **性能与精度 tradeoff**：float32 误差典型 1e-06~1.1e-05（569 样本总体 max 8.73e-5、99.9 分位 8.33e-5；10,000 压力样本 max 8.50e-5、99.9 分位 7.61e-5，全部 `n_gt_1e4=0`）；需要严格双精度时用 `accum_double`（p50 约慢 5%~10%，误差可到 8.4e-08）。`partial4` 空闲重测后 p99 3.368 低于 float32 4.710 的 1.5 倍、误差 1.943e-6 介于两者之间，重评为可选中间项（默认仍 float32）；uint16/int16 量化、深度/尾部树截断、Q24/Q16 定点比较等仍淘汰，不作为默认路径。
 6. **旧文档数值**：`ADVANCED_METHODS.md`、`METHOD_BEST_SCENARIOS.md`、`treemodel2cpp_benchmark_summary.md` 中的旧延迟来自早期硬件/模型/编译口径，不能与新表混排。
-7. **多线程与批量**：单样本绑核场景下多线程普遍恶化 p99，不设默认、不新增单请求内多线程 API；跨样本 8 通道批量仅在批量 ≥16 时有约 4.6~5.7 倍吞吐收益（Zen3 合成模型）；AWS Ice Lake 跨样本 16 样本通道在 depth 6 批量≥16 时比 8 样本慢 7%~11%（无收益）、depth 10 批量≥16 快 1.42~1.54x；跨样本 8/16 通道已产品化为显式 `method="cross_sample_simd"` 的 `predict_batch_cols` 批量接口，不纳入单样本 `predict` 默认路径与 `auto`。多请求优先用 `predict_batch`；批量不可用时可用现有生成器把森林切成两个独立函数，由两个线程处理不同请求并写独立部分和再合并，详见“多请求部署口径与森林切分”。
+7. **多线程与批量**：单样本绑核场景下多线程普遍恶化 p99，不设默认、不新增单请求内多线程 API；跨样本 8 通道批量仅在批量 ≥16 时有约 4.6~5.7 倍吞吐收益（Zen3 合成模型）；AWS Ice Lake 跨样本 16 样本通道在 depth 6 批量≥16 时比 8 样本慢 7%~11%（无收益）、depth 10 批量≥16 快 1.42~1.54x，depth 8/12 中间点 BLOCKED；跨样本 8/16 通道已产品化为显式 `method="cross_sample_simd"` 的 `predict_batch_cols` 批量接口，不纳入单样本 `predict` 默认路径与 `auto`。多请求优先用 `predict_batch`；批量不可用时可用现有生成器把森林切成两个独立函数，由两个线程处理不同请求并写独立部分和再合并，详见“多请求部署口径与森林切分”。
 8. **AVX-512 编译目标风险**：AVX2 8 通道生成器在 Ice Lake 上用 `-march=icelake-server` 编译不保证更快（`oblivious_simd` 实测慢约 11.0%，blend_regroup 更快），16 通道生成器在深度 6 模型上也不快于 8 通道；发布前必须在目标机 benchmark，不能只凭 `-march=native` 或 AVX-512 可用性假定最快。
 
 ## 评审记录、已排除方案与 CPU/环境依赖边界
@@ -582,6 +625,11 @@ AWS 全部组合 `n_gt_1e4=0`，`max_abs_err` 与本地一致（1.91e-6~7.80e-5�
 | 阈值编号化（SoA 节点 5 B→2 B） | `.rodata` 降 26.8%~31.5%，但 p50 延迟升 19.8%~22.7%（CatBoost 5.030/5.972→6.172/6.952、XGBoost 5.170/6.992→6.192/8.436、LightGBM 5.130/5.350→6.252/6.412 ns/tree）；瓶颈在依赖链与条件号间接寻址，不纳入生成器 |
 | 16 树组 ymm（AVX-512VL） | CatBoost ymm16 0.998 未快于 ymm8 0.986，zmm16 1.140 更慢；XGBoost/LightGBM 持平；auto 仍选 8 通道 |
 | partial4 原淘汰依据 | 原 p99 21.360 来自兄弟核繁忙口径；空闲重测 p99 3.368 ≤ float32 4.710×1.5，重评为可选中间项（默认仍 float32） |
+| 标量部分和/insert 累加变体（round6） | `acc_scalar_partial2/4/lane8` p50 1.182~1.282、`acc_vec_insert1/4` 1.202~1.242，均慢于基线 1.122；500 条 `vaddss` 已分布在多个目的地寄存器而非单链，不采用 |
+| 寄存器常驻预广播（round6） | `reg_direct_bcast` p50 1.062（<1.122）且非向量 995（-4）、栈 804→704，单独达标；但与向量叶累加组合 p50 同为 1.002 无额外收益，不接入生成器 |
+| 局部搜索/ILS 重分组（round6） | mean d 2.457→2.320 未达 <2.0 判据（blend 542→491、p50 1.062）；贪心已接近局部最优，停止 |
+| LUT 跨树交织布局（round6） | 全量 p50 1.162 慢于基线 1.122；gather 边际成本 0.422→0.362 仅降 14.2%（86% 留存），成本来自微码/端口而非缓存行，停止布局方向 |
+| 跨样本 16 样本通道 depth 8/12 拐点 | BLOCKED：需 AVX-512 机器补测；本地编译校验通过但无法测性能，当前 depth≥10 建议为暂定 |
 
 ### CPU 或环境依赖边界
 
@@ -592,7 +640,7 @@ AWS 全部组合 `n_gt_1e4=0`，`max_abs_err` 与本地一致（1.91e-6~7.80e-5�
 | SMT 与兄弟核负载 | SMT 开关、兄弟核忙闲与系统负载 | 本机 E5 空闲物理核使 p99 16.93 降至 3.79、max 877.57 降至 77.55；AWS SMT 开关 oblivious_simd 为 2.14/2.17 对 2.14/2.18 | E5 兄弟核归因仅限本机高负载；AWS 空闲单核 SMT 开关差异在 2% 以内 |
 | 频率调节与调度 | scaling_governor 与 cgroup CPU 配额 | 本机 schedutil 不可写；AWS 无 cpufreq 目录；S7 cgroup 配额 100000 | performance 调频仍阻塞，多线程 p99 不外推 |
 | 硬件性能计数器 | CPU PMU 与 perf_event_paranoid | 本机参数为 4；AWS root 设为 -1 后仍报 No supported events | 无 IPC、缓存与分支缺失结论，仅用纯计时与工作集解释 |
-| 指令集与生成器实现 | AVX2 与 AVX-512 可用性 | Zen3 无 AVX-512；AWS Ice Lake 16 通道生成器误差超限样本 0，深度 6 模型 p50 相对 8 通道为 0.99x~1.15x（不更快）；自动选型默认 8 通道 | SIMD 方法需 AVX2；16 通道显式 opt-in，不由 auto 启用 |
+| 指令集与生成器实现 | AVX2 与 AVX-512 可用性 | Zen3 无 AVX-512；AWS Ice Lake 16 通道生成器误差超限样本 0，深度 6 模型 p50 相对 8 通道为 0.99x~1.15x（不更快）；自动选型默认 8 通道；跨样本 16 样本通道 depth 8/12 拐点 BLOCKED（本地仅编译校验通过） | SIMD 方法需 AVX2；16 通道显式 opt-in，不由 auto 启用 |
 | 多线程尾延迟 | 绑核、调度、cgroup 与 SMT | S7 绑核组 p99 全部恶化；不绑核仅两档达 1.5 倍；逐样本最大差为 0 | 不设默认、不新增接口；p99 数值仅本机口径 |
 | 自动选型结果 | 目标机构建期微基准 | 旧配置真实模型最大遗憾 1.006；深度 6 改护栏后 E7 重跑三模型遗憾 1.000/0.996/1.000；XGBoost 旧配置由静态 oblivious_simd 改为 branch_free | 选中方法随目标机变化，不写死全局默认 |
 | 批量吞吐幅度 | 跨样本实现与 CPU | Zen3 1000 树合成模型 depth 6/10 批量不小于 16 时 xs8 快 4.6~5.7 倍；AWS Ice Lake 同口径 xs16 在 depth 6 批量≥16 时比 xs8 慢 7%~11%（无收益），depth 10 批量≥16 快 1.42~1.54x | 批量幅度不作跨机保证；跨样本 8/16 通道已产品化为显式 `cross_sample_simd`，`auto` 不启用，单样本口径不变 |
@@ -610,6 +658,7 @@ AWS 全部组合 `n_gt_1e4=0`，`max_abs_err` 与本地一致（1.91e-6~7.80e-5�
 | 依赖链机制方向 | 特征供给与依赖链是主要矛盾，预广播 blend 在两个 CPU 上均快于 gather | 本机 gather 3.17 对 blend 1.62；AWS 2.14 对 1.81；特征值换常数 0.70 对 3.15 |
 | 近似方案淘汰 | int16/uint16 量化、深度截断、尾部树截断未同时满足相关系数与最大绝对误差门限 | S5 最大误差 2.50e-4；E9 各变体全部失败，不纳入生成器 |
 | 精度误差量级 | float32 累加误差约 1e-5（569/10,000 样本最坏 8.73e-5/8.50e-5），double 累加约 8.44e-8，剩余来自叶值 float32 存储 | 本地与 AWS 一致，超 1e-4 样本数均为 0；全部样本超 1e-4 计数 0 |
+| 向量叶累加机制 | float32 + SIMD 且 `accum_double=False` 时每树组一次向量 gather + `addps` 累加、末尾水平求和，误差与正确性在门限内且指令数近似减半 | 三路径单测精确性通过；CatBoost 500 树 depth=6 三次重复 p50 1.002、误差 1.353e-6、`n_gt_1e4=0`、指令 4,140→2,447；`accum_double=True`/double 仍走标量 |
 
 上述可靠结论由模型结构、算法与确定性求和决定，在已验证的 x86-64 CPU 与编译目标上保持一致。环境依赖表中的延迟、排序与选型结论受 CPU、编译器与调度环境影响，只在对应环境内成立。以下边界不属于 CPU 依赖，但同样限制外推：合成满二叉树填充率 100%，旧配置 LightGBM 填充率约 0.03%、深度 6/num_leaves=64 重测填充率 27.9%，合成加速比只作方法说明；不同口径数值不纳入本文表格对比。
 
@@ -639,3 +688,4 @@ python3 tools/benchmark_variants.py --flags "-std=c++17 -O3 -march=haswell -mavx
 | perf 硬件计数器 | 本机 `perf_event_paranoid=4`；AWS root 已设 `-1` 但 Nitro 无 CPU PMU 设备，`perf stat -e cycles,instructions,cache-misses` 报 `No supported events` | 使用 bare-metal 或暴露硬件 PMU 的实例/权限 | 采集 cache miss/branch 计数并与工作集推断交叉验证 |
 | 阶段 4 (b) 本机关闭 SMT | 本机 `smt/control` 不可写（AWS root 已解锁并完成 SMT 开/关对照，无显著 p50/p99 差异） | 本机由运维/root 关闭 SMT | 如需本机口径对齐，在本机重测 busy fraction |
 | 阶段 4 (c) performance 调频 | 仍无 cpufreq 写权限；本机 E5 空闲重测与 round5 空闲重测均已完成，仅调频对照未做 | root/运维写入或授权 | 重跑 E5 四环境确认 governor 影响 |
+| 跨样本 16 样本通道 depth 8/12 拐点 | AWS Ice Lake 实例 `ubuntu@3.115.14.3` 已关机且本机无 AWS 控制凭据/CLI；本地 Zen3 无 AVX-512，仅完成 `-mavx512f -mavx512vl` 编译校验 | 用户重启 AWS Ice Lake 实例或提供其他 AVX-512 机器 | 在目标机用 E4 同口径（1000 树、100 特征、500 样本）测 depth 8/12、批量 16/100 的 xs16/xs8 延迟比，确定拐点后更新方法选用建议表 |

@@ -15,12 +15,24 @@ DESIGN RATIONALE:
     pre-broadcast blend, and ``blend_regroup`` greedily groups trees by
     per-depth feature affinity before flattening.
 
+    For float32 without double accumulation, leaf lookups are accumulated in
+    vector registers: one ``i32gather`` per tree group fetches all lane leaf
+    values, ``addps`` accumulates them into a single vector accumulator, and
+    one horizontal reduction is emitted after all groups.  This replaces one
+    scalar leaf load plus one scalar ``vaddss`` per tree with vector work and
+    removes the per-tree serial scalar add chain.  ``accum_double`` keeps the
+    scalar double accumulation path so its precision contract is unchanged.
+
 EVIDENCE:
     On AWS Ice Lake, compiling AVX2 blend code with AVX-512VL enabled lowers
     ``vblendvps`` to EVEX ``vblendmps {k}`` and cuts blend latency, while a
     16-lane AVX-512 path doubles lanes per group (see
-    docs/OPTIMIZATION_HISTORY_AND_LIMITS.md stage 7).  Correctness is
-    verified in tests/test_blend_regroup.py and on Ice Lake.
+    docs/OPTIMIZATION_HISTORY_AND_LIMITS.md stage 7).  On Zen3, CatBoost 500
+    trees depth=6 with ``blend_regroup`` drops from 1.122 to 1.002 ns/tree
+    (p50 median of three runs) with max absolute error 1.353e-6 and the
+    instruction count falls from 4,140 to 2,447 (scalar ``vaddss`` from 500 to
+    5); see docs/OPTIMIZATION_HISTORY_AND_LIMITS.md round 6.  Correctness is
+    verified in tests/test_blend_regroup.py.
 """
 
 from __future__ import annotations
@@ -122,8 +134,59 @@ class ObliviousSimdGenerator(ObliviousGenerator):
         """SIMD 版不使用基类的 fi/th/lv, 由 predict 函数内部生成 gfi/gth/glv."""
         return []
 
+    @staticmethod
+    def _leaf_offsets_expr(lanes: int, n_leaves: int) -> str:
+        """Return the constant per-lane leaf-table offsets for a tree group."""
+        vals = ", ".join(str(lane * n_leaves) for lane in range(lanes))
+        return f"_mm{lanes * 32}_setr_epi32({vals})"
+
+    def _append_vector_leaf_accum(
+        self, lines: list[str], g_expr: str, n_leaves: int, lanes: int
+    ) -> None:
+        """Emit one vector gather plus vector accumulate for a tree group.
+
+        ``glv`` is lane-major per group (``lane * n_leaves + leaf_index``),
+        so gather offsets are ``idx + [0, n_leaves, ..., (lanes-1)*n_leaves]``.
+        """
+        if lanes == 16:
+            lines.extend(
+                [
+                    f"        const float* gl = glv + {g_expr} * 16 * {n_leaves};",
+                    "        __m512i offs = _mm512_add_epi32(idx, "
+                    f"{self._leaf_offsets_expr(16, n_leaves)});",
+                    "        __m512 lv = _mm512_i32gather_ps(offs, gl, 4);",
+                    "        accv = _mm512_add_ps(accv, lv);",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    f"        const float* gl = glv + {g_expr} * 8 * {n_leaves};",
+                    "        __m256i offs = _mm256_add_epi32(idx, "
+                    f"{self._leaf_offsets_expr(8, n_leaves)});",
+                    "        __m256 lv = _mm256_i32gather_ps(gl, offs, 4);",
+                    "        accv = _mm256_add_ps(accv, lv);",
+                ]
+            )
+
+    def _append_vector_hsum(self, lines: list[str], lanes: int) -> None:
+        """Emit the final horizontal reduction of the vector accumulator."""
+        if lanes == 16:
+            lines.append("    total += _mm512_reduce_add_ps(accv);")
+        else:
+            lines.extend(
+                [
+                    "    __m128 lo = _mm256_castps256_ps128(accv);",
+                    "    __m128 hi = _mm256_extractf128_ps(accv, 1);",
+                    "    __m128 sumv = _mm_add_ps(lo, hi);",
+                    "    sumv = _mm_hadd_ps(sumv, sumv);",
+                    "    sumv = _mm_hadd_ps(sumv, sumv);",
+                    "    total += _mm_cvtss_f32(sumv);",
+                ]
+            )
+
     def _append_leaf_sum(self, lines: list[str], n_leaves: int, lanes: int) -> None:
-        """Append accumulation of ``lanes`` leaf lookups for one group."""
+        """Append scalar accumulation of ``lanes`` leaf lookups for one group."""
         terms = []
         for lane in range(lanes):
             expr = f"gl[{lane * n_leaves} + ii[{lane}]]"
@@ -157,6 +220,7 @@ class ObliviousSimdGenerator(ObliviousGenerator):
         is_avx512 = self.simd_isa == "avx512"
         isa_label = "AVX-512F 16-lane" if is_avx512 else "AVX2 8-lane"
         flag_label = "-mavx512f" if is_avx512 else "-mavx2"
+        vec_leaf = ft == "float" and not self.accum_double
 
         lines: list[str] = []
 
@@ -196,6 +260,12 @@ class ObliviousSimdGenerator(ObliviousGenerator):
                     "",
                 ]
             )
+            if vec_leaf:
+                if is_avx512:
+                    lines.append("    __m512 accv = _mm512_setzero_ps();")
+                else:
+                    lines.append("    __m256 accv = _mm256_setzero_ps();")
+                lines.append("")
 
             if self.feature_mode == "gather":
                 if is_avx512:
@@ -216,11 +286,18 @@ class ObliviousSimdGenerator(ObliviousGenerator):
                             "idx, cmp, idx, _mm512_set1_epi32(1 << d));",
                             "        }",
                             "",
-                            "        alignas(64) int ii[16];",
-                            "        _mm512_store_si512((void*)ii, idx);",
-                            f"        const {ft}* gl = glv + g * 16 * {n_leaves};",
                         ]
                     )
+                    if vec_leaf:
+                        self._append_vector_leaf_accum(lines, "g", n_leaves, 16)
+                    else:
+                        lines.extend(
+                            [
+                                "        alignas(64) int ii[16];",
+                                "        _mm512_store_si512((void*)ii, idx);",
+                                f"        const {ft}* gl = glv + g * 16 * {n_leaves};",
+                            ]
+                        )
                 else:
                     lines.extend(
                         [
@@ -239,12 +316,20 @@ class ObliviousSimdGenerator(ObliviousGenerator):
                             "            idx = _mm256_or_si256(idx, bit);",
                             "        }",
                             "",
-                            "        alignas(32) int ii[8];",
-                            "        _mm256_store_si256((__m256i*)ii, idx);",
-                            f"        const {ft}* gl = glv + g * 8 * {n_leaves};",
                         ]
                     )
-                self._append_leaf_sum(lines, n_leaves, lanes)
+                    if vec_leaf:
+                        self._append_vector_leaf_accum(lines, "g", n_leaves, 8)
+                    else:
+                        lines.extend(
+                            [
+                                "        alignas(32) int ii[8];",
+                                "        _mm256_store_si256((__m256i*)ii, idx);",
+                                f"        const {ft}* gl = glv + g * 8 * {n_leaves};",
+                            ]
+                        )
+                if not vec_leaf:
+                    self._append_leaf_sum(lines, n_leaves, lanes)
                 lines.append("    }")
                 lines.append("")
             else:
@@ -300,12 +385,15 @@ class ObliviousSimdGenerator(ObliviousGenerator):
                                 f"{1 << d}));"
                             )
                             lines.append("        }")
-                        lines.append("        alignas(64) int ii[16];")
-                        lines.append("        _mm512_store_si512((void*)ii, idx);")
-                        lines.append(
-                            f"        const {ft}* gl = glv + {g} * 16 * {n_leaves};"
-                        )
-                        self._append_leaf_sum(lines, n_leaves, lanes)
+                        if vec_leaf:
+                            self._append_vector_leaf_accum(lines, str(g), n_leaves, 16)
+                        else:
+                            lines.append("        alignas(64) int ii[16];")
+                            lines.append("        _mm512_store_si512((void*)ii, idx);")
+                            lines.append(
+                                f"        const {ft}* gl = glv + {g} * 16 * {n_leaves};"
+                            )
+                            self._append_leaf_sum(lines, n_leaves, lanes)
                         lines.append("    }")
                     lines.append("")
                 else:
@@ -360,14 +448,23 @@ class ObliviousSimdGenerator(ObliviousGenerator):
                             )
                             lines.append("            idx = _mm256_or_si256(idx, bit);")
                             lines.append("        }")
-                        lines.append("        alignas(32) int ii[8];")
-                        lines.append("        _mm256_store_si256((__m256i*)ii, idx);")
-                        lines.append(
-                            f"        const {ft}* gl = glv + {g} * 8 * {n_leaves};"
-                        )
-                        self._append_leaf_sum(lines, n_leaves, lanes)
+                        if vec_leaf:
+                            self._append_vector_leaf_accum(lines, str(g), n_leaves, 8)
+                        else:
+                            lines.append("        alignas(32) int ii[8];")
+                            lines.append(
+                                "        _mm256_store_si256((__m256i*)ii, idx);"
+                            )
+                            lines.append(
+                                f"        const {ft}* gl = glv + {g} * 8 * {n_leaves};"
+                            )
+                            self._append_leaf_sum(lines, n_leaves, lanes)
                         lines.append("    }")
                     lines.append("")
+
+            if vec_leaf:
+                self._append_vector_hsum(lines, lanes)
+                lines.append("")
 
         # --- Remainder trees (scalar fallback) ---
         if remainder > 0:

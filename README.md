@@ -129,6 +129,8 @@ int main() {
 
 调用 `treemodel2cpp.analyze_auto_selection(model)` 可读取 `k_histogram`、`lut_memory_bytes`、`padded_simd_lut_bytes`、`fill_rate`、`estimated_soa_bytes`、`dedup_eligible`、`d1_share`、`symmetry_score`、`estimated_dedup_bytes` 与选型 `reason`。
 
+`float_type="float"` 且 `accum_double=False` 的 SIMD LUT 生成路径（`oblivious_simd*`、`oblivious_hybrid*` 的 SIMD/blend/regroup 变体）已用向量寄存器累加叶值：每个树组一次 `i32gather` 取 8/16 个 lane 的叶值，`addps` 累加到向量累加器，末尾做一次水平求和；`accum_double=True` 或 `float_type="double"` 仍走标量累加保持双精度。
+
 ### 目标 CPU 参数 (`target_isa`)
 
 `gen_header`、`build_so`、`select_method`、`analyze_auto_selection` 都接受一个简单的 `target_isa` 参数，自动决定支持的算子集、生成器 lane 宽度与编译 flags：
@@ -140,7 +142,7 @@ int main() {
 | `"avx512"` | 显式 16 通道 AVX-512F intrinsics（`__m512`，仅 float32） | `-mavx512f -mavx512vl` |
 | `"scalar"` | auto 不选 SIMD LUT 方法；显式指定 SIMD 方法报错 | 无 SIMD 强制 flags |
 
-`auto` 在 AVX-512 机器上仍选 8 通道生成器：AWS Ice Lake 深度 6 实测单样本树组 16 通道不优于 8 通道（CatBoost 慢 1.01x~1.15x，如 `blend_regroup` 1.138 vs 0.986 ns/tree；XGBoost 与 LightGBM 在 0.99x~1.01x 内），而 `-march=native` 仍可把 AVX2 源码的 blend 编译为 EVEX 指令。进一步用 256 位 ymm（AVX-512VL）跑 16 树组的 `blend_regroup` 与 ymm 8 通道、zmm 16 通道同机对照：CatBoost ymm16 0.998/1.066 慢于 ymm8 0.986/1.054，zmm16 1.140/1.202；XGBoost 三者 p50 5.258/5.258/5.266，LightGBM 14.370/14.320/14.408。ymm16 未快于 ymm8，确认单样本树组路径瓶颈在每树工作量与索引链而非 lane 宽度，`auto` 不启用 16 树组 ymm。跨样本路径已产品化为显式 `method="cross_sample_simd"`：列主序批量接口 `predict_batch_cols` 默认生成 AVX2 8 样本通道，显式 `target_isa="avx512"` 生成 AVX-512F 16 样本通道；AWS Ice Lake 实测 16 样本通道在 depth 6 批量 ≥16 时比 8 样本慢 7%~11%，depth 10 批量 ≥16 时快 1.42~1.54x（见“多请求部署口径”）。该方法不进入 `auto`（`auto` 为单样本构建期选型）；单样本树组需要 16 通道时显式传 `target_isa="avx512"`。
+`auto` 在 AVX-512 机器上仍选 8 通道生成器：AWS Ice Lake 深度 6 实测单样本树组 16 通道不优于 8 通道（CatBoost 慢 1.01x~1.15x，如 `blend_regroup` 1.138 vs 0.986 ns/tree；XGBoost 与 LightGBM 在 0.99x~1.01x 内），而 `-march=native` 仍可把 AVX2 源码的 blend 编译为 EVEX 指令。进一步用 256 位 ymm（AVX-512VL）跑 16 树组的 `blend_regroup` 与 ymm 8 通道、zmm 16 通道同机对照：CatBoost ymm16 0.998/1.066 慢于 ymm8 0.986/1.054，zmm16 1.140/1.202；XGBoost 三者 p50 5.258/5.258/5.266，LightGBM 14.370/14.320/14.408。ymm16 未快于 ymm8，确认单样本树组路径瓶颈在每树工作量与索引链而非 lane 宽度，`auto` 不启用 16 树组 ymm。跨样本路径已产品化为显式 `method="cross_sample_simd"`：列主序批量接口 `predict_batch_cols` 默认生成 AVX2 8 样本通道，显式 `target_isa="avx512"` 生成 AVX-512F 16 样本通道；AWS Ice Lake 实测 16 样本通道在 depth 6 批量 ≥16 时比 8 样本慢 7%~11%，depth 10 批量 ≥16 时快 1.42~1.54x（见“多请求部署口径”）；depth 8/12 中间拐点尚缺数据（BLOCKED，需 AVX-512 目标机），当前 depth≥10 建议为暂定。该方法不进入 `auto`（`auto` 为单样本构建期选型）；单样本树组需要 16 通道时显式传 `target_isa="avx512"`。
 
 ```python
 # 显式使用 16 通道 AVX-512F 生成器（仅 float32）
@@ -411,7 +413,10 @@ ymm16 未快于 ymm8（CatBoost 0.998 vs 0.986），三种宽度基本持平；1
 
 ##### 其他已排除方向与消融结论
 
-- 消融（CatBoost `blend_regroup` 基线 1.122/1.582）：索引换常数 0.620（降 44.7%）、LUT 换常数保留 gather 1.062（降 39.7%）、特征换常数 0.760（降 32.3%）、去 gather 常量累加 0.640；objdump 内层循环基线 5,678 条（向量 3,141 / 标量 2,537），当前索引已在向量域累加（`vpor` 258、`vpand` 285、无 `vmovmskps` 标量移位）。两层合并索引 1.082 但 p99 2.244 退化，不接入；组间交错 1.122 无收益；LUT gather 三变体 p50 1.162~1.222 均慢于现状，保留现状。
+- 消融（CatBoost `blend_regroup` 基线 1.122/1.582）：索引换常数 0.620（降 44.7%）、LUT 换常数保留 gather 1.062（降 39.7%）、特征换常数 0.760（降 32.3%）、去 gather 常量累加 0.640；以 `objdump -d --no-show-raw-insn` 重测基线对象共 4,140 条（向量 3,141 / 非向量 999），旧 5,678/2,537 来自 raw-byte 误计数已纠正；999 条非向量构成：主路径 906（`movslq` 463、`add` 348、`sub` 58、`mov` 28、`movabs` 6、`shl` 2、`xor` 1）、前置 20、收尾 73。当前索引已在向量域累加（`vpor`/`vpand`、无 `vmovmskps` 标量移位）。两层合并索引 1.082 但 p99 2.244 退化，不接入；组间交错 1.122 无收益；LUT gather 三变体 p50 1.162~1.222 均慢于现状，保留现状。
+- 向量叶累加已产品化（float32 + SIMD 且 `accum_double=False`）：AVX2 用 `_mm256_i32gather_ps` + `_mm256_add_ps` + `_mm_hadd_ps`，AVX-512 用 `_mm512_i32gather_ps` + `_mm512_add_ps` + `_mm512_reduce_add_ps`；CatBoost 500 树 depth=6 三次重复 p50 1.002/1.002/1.002、p99 1.122、最大绝对误差 1.353e-6、`n_gt_1e4=0`，对象指令 2,447 条（向量 2,357 / 非向量 90，`vgatherdps` 62、`vaddps` 63、`vaddss` 5）；`accum_double=True` 与 double 仍走标量路径。实测 500 条 `vaddss` 分布在多个部分和/目的寄存器（非单条 500 步依赖链）。
+- 标量部分和与 insert 变体均劣于基线（`acc_scalar_partial2/4/lane8` 1.182/1.282/1.242，`acc_vec_insert1/4` 1.202/1.242）；direct broadcast 组合（`acc_gather_direct1/4`）p50 同为 1.002，无额外收益。寄存器常驻预广播 `reg_direct_bcast`（按层 1~2 特征向量临时驻留，16 个 ymm 全占用）p50 1.062、最大误差 3.992e-6、非向量 995（-4）、栈操作数 804→704、总指令 4,258（向量 3,263、`vbroadcastss` 43），单独满足「标量指令下降且 p50<1.122」；与向量叶累加组合无额外 p50 收益，故未接入生成器。
+- 局部搜索/ILS 重分组：mean d 2.457→2.320（未达 <2.0 判据）、blend 操作 542→491、p50 1.062，判据未达，贪心重分组已接近局部最优，停止该方向。LUT 跨树交织布局 p50 1.162（>1.122）、误差 3.992e-6 不变；gather 边际成本由基线 1.062−0.640=0.422 降至交织后 1.002−0.640=0.362（降 14.2%，86% 留存），成本主要来自 gather 微码与端口而非缓存行，停止 LUT 布局方向。
 - 树组静态统计：16 树组 mean d=3.946（>3.3 阈值）、per-tree blend 1.096；32 树组 mean d=6.467、per-tree blend 0.986，但布码与寄存器压力无收益，不实现。相同结构树对 5,758/124,750=4.62%（<10%）、死层 0/3,000=0%（前提：breast_cancer 全样本、值域有界），不实现。Q24 决策翻转 1/1,707,000 且 int32 溢出值 63,277，Q16 翻转 202/1,707,000（trunc 189），不实现。叶值压缩 + popcount rank 不实现（只读 285,760 B 在 L2 内，收益有限），保留为硬预算时备选。
 - 阈值编号化（SoA 节点 5 B→2 B）：每层建全局条件表、节点存 uint16 条件号，`.rodata` 降 26.8%~31.5%（285,760→195,872 / 196,720 / 209,056 B），但 p50 延迟升 19.8%~22.7%（CatBoost 5.030/5.972→6.172/6.952、XGBoost 5.170/6.992→6.192/8.436、LightGBM 5.130/5.350→6.252/6.412 ns/tree），误差不变、`n_gt_1e4=0`；瓶颈在依赖链与条件号间接寻址，不采用。原预测“约 150 KB、2.7 ns/tree”未成立（实际 195,872~209,056 B、6.172~6.252 ns/tree）。
 - E8 完美哈希边界修正：同一特征多个阈值冲突会使部分 mask 不可达，可行键可少于 2^k；但非对称树可行键仍远大于叶数 L（深度 6 全树 feasible/叶：XGBoost 35,245.9x、LightGBM 3,698.4x；k≤20/12 子集 2,024.3x / 125.8x），CHD/PTHash 不能降到 O(L)。CatBoost 对称树可行键仅省 16.1%（32,000→26,834），CHD 下界 214,672 B 超过 dense 值表 128,000 B，PTHash 下界 120,753 B 仅省约 5.7% 且增加间接查表；保留 k≤12 dense、k>12 packed 分界。
@@ -489,7 +494,7 @@ python3 tools/evaluate_blend_regroup.py \
 | 非 x86-64 架构 | 仅测 x86-64 AVX2/AVX-512，未测 ARM/NEON 等 | 新增架构需在目标机重跑同口径基准，不能外推当前延迟 |
 | float64 延迟表 | 主表均为 float32；`accum_double=True` 有正确性与历史性能数据（p50 约 +5%~10%） | 需要 float64 延迟结论时在目标机同口径复测 |
 | `if_else` 的 AWS 数据 | 仅本地 Zen3 补充实测，AWS 未测 | 如需跨 CPU 对照，在目标机按同 harness 补测 |
-| 跨样本 16 样本通道 | 已产品化为 `method="cross_sample_simd"` + `predict_batch_cols`；AWS Ice Lake 1000 树合成模型实测 depth 6 批量 ≥16 时比 8 样本慢 7%~11%，depth 10 批量 ≥16 时快 1.42~1.54x | 默认 8 通道 AVX2；16 通道显式 `target_isa="avx512"`，建议 depth≥10 且批量 ≥16；`auto` 不启用跨样本方法 |
+| 跨样本 16 样本通道 | 已产品化为 `method="cross_sample_simd"` + `predict_batch_cols`；AWS Ice Lake 1000 树合成模型实测 depth 6 批量 ≥16 时比 8 样本慢 7%~11%，depth 10 批量 ≥16 时快 1.42~1.54x；depth 8/12 中间拐点数据 BLOCKED（AWS 实例已关机且本机无 AVX-512；本地 `-mavx512f -mavx512vl` 语法/ISA 编译校验通过，性能未测） | 默认 8 通道 AVX2；16 通道显式 `target_isa="avx512"`，depth≥10 且批量 ≥16 为暂定建议，待补测 depth 8/12 后按判据更新；`auto` 不启用跨样本方法 |
 | `auto` 选型结果 | 依赖目标机构建期微基准，表中为 Zen3 实测 | 目标机直接运行 `auto` 即按该机重选，不写死全局最快方法 |
 | 旧矩阵口径 | SoA/branch_free 矩阵为早期合成满二叉树口径（`N_FEATURES=100, N_SAMPLES=100, N_RUNS=3, N_ITER=5000`） | 仅展示树数/深度趋势，不与上方真实模型深度 6 表混比 |
 
@@ -644,7 +649,7 @@ $ ldd model.so
 | `method="oblivious_hybrid_blend_regroup"` | `oblivious_hybrid` + 每个 k 组内 blend + 亲和度重排 | float32 + SIMD；适合 k 混合森林 |
 | `method="soa_dedup"` | SoA + 层内重复条件去重，单条件层广播 | float32 + AVX2，`depth<=12`，去重判据与预算满足 |
 | `method="soa_dedup_blend"` | `soa_dedup` + 可广播层预广播静态 blend | 高对称/高去重森林（CatBoost、部分 XGBoost） |
-| `method="cross_sample_simd"` | 跨样本批量 SIMD：列主序 `predict_batch_cols`，AVX2 8 样本 / AVX-512 16 样本通道 | float32 + SIMD；显式 opt-in，不进入 `auto`；16 通道需 `target_isa="avx512"`，depth≥10 且批量≥16 有收益 |
+| `method="cross_sample_simd"` | 跨样本批量 SIMD：列主序 `predict_batch_cols`，AVX2 8 样本 / AVX-512 16 样本通道 | float32 + SIMD；显式 opt-in，不进入 `auto`；16 通道需 `target_isa="avx512"`，depth≥10 且批量≥16 暂定有收益（depth 8/12 待补测） |
 
 `soa`、`oblivious_simd*`、`oblivious_hybrid_blend*`、`soa_dedup*`、`cross_sample_simd` 需要 SIMD 目标与 float32，`target_isa="scalar"` 或 `float_type="double"` 显式调用会报错（`cross_sample_simd` 也不支持 `accum_double=True` 与 `cstyle=True`）。其余生成参数：`float_type="float"|"double"`（double 禁用 SIMD LUT）；`accum_double=True`（叶值存储不变，累加与 C++ `predict` 返回 double，`build_so` 最终单次舍入到 `float_type`，不支持 `cstyle=True`）；`group_size=None|0|正整数`（`branch_free`/`if_else` 每函数树数，`0` 不分组）。显式 `method` 直接生成对应方法，`auto` 才执行构建期微基准。
 

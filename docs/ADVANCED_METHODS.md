@@ -20,7 +20,7 @@ treemodel2cpp 通过少量参数控制代码生成。`method` 决定生成哪种
 | `oblivious_hybrid_blend_regroup` | `oblivious_hybrid` + 每个 k 组内的预广播 blend + 特征亲和度重排 | float32 + SIMD 目标 | 适合 k 混合森林；按 k 组内 8/16 树一组重排 |
 | `soa_dedup` | SoA + 层内重复 `(feature, threshold)` 条件去重，单条件层直接广播 | float32 + AVX2，`depth<=12`，去重判据与预算满足 | 高对称/高去重森林（CatBoost、部分 XGBoost）可减少 `.rodata` 与延迟 |
 | `soa_dedup_blend` | `soa_dedup` 的可广播层改用预广播静态 blend 特征供给 | 同 `soa_dedup`，且去重判据满足 | 适合高去重且大量可广播层的模型 |
-| `cross_sample_simd` | 跨样本批量 SIMD，生成 `predict_batch_cols` 列主序批量接口；AVX2 8 样本通道，显式 `target_isa="avx512"` 为 AVX-512F 16 样本通道 | float32 + SIMD 目标；显式 opt-in，不进入 `auto` | 多请求批量场景：depth≥10 且批量 ≥16 时 16 通道实测快 1.42~1.54x；depth 6 批量场景慢 7%~11%，用 8 通道；单样本 `predict` 兼容标量路径 |
+| `cross_sample_simd` | 跨样本批量 SIMD，生成 `predict_batch_cols` 列主序批量接口；AVX2 8 样本通道，显式 `target_isa="avx512"` 为 AVX-512F 16 样本通道 | float32 + SIMD 目标；显式 opt-in，不进入 `auto` | 多请求批量场景：depth≥10 且批量 ≥16 时 16 通道实测快 1.42~1.54x（depth 8/12 拐点待 AVX-512 机器补测，当前建议为暂定）；depth 6 批量场景慢 7%~11%，用 8 通道；单样本 `predict` 兼容标量路径 |
 
 ### 2. `target_isa`：目标 CPU 指令集与 lane 宽度
 
@@ -53,6 +53,7 @@ treemodel2cpp 通过少量参数控制代码生成。`method` 决定生成哪种
 - `oblivious_simd*` 要求全部树同 k，或 padded LUT 字节在预算内；混合 k 请使用 `oblivious_hybrid*`。
 - `oblivious_hybrid*` 与 `soa_dedup*` 的 LUT/内存预算、深度、去重护栏由 `auto` 静态判定；显式方法需自行确认模型满足条件。
 - `blend_regroup` 方法只改变 float32 求和顺序，不保证逐位一致；需要逐位一致时使用非 regroup 方法。
+- float32 + SIMD 且 `accum_double=False` 时，SIMD LUT 生成路径（`oblivious_simd*`、`oblivious_hybrid*` 的 SIMD/blend/regroup 变体）用向量寄存器做叶值累加：每树组一次 `i32gather` 取 8/16 lane 叶值、`addps` 累加到向量累加器、末尾一次水平求和；`accum_double=True` 或 `float_type="double"` 仍走标量累加。深度 6 CatBoost 实测 p50 由 1.122 降至 1.002 ns/tree、最大绝对误差 1.353e-6、`n_gt_1e4=0`。
 - 命令行等价参数：`python3 model2so.py --modelpath MODEL --savepath OUT.so --method METHOD --target_isa ISA --float_type TYPE`。
 
 ## auto 选择流程
