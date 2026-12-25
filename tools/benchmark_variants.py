@@ -54,6 +54,7 @@ FLAGS = [
 ]
 ALL_METHODS: list[MethodType] = [
     "branch_free",
+    "if_else",
     "soa",
     "soa_dedup",
     "soa_dedup_blend",
