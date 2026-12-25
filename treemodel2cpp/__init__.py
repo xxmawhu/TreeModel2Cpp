@@ -308,9 +308,11 @@ def gen_header(
             Note: "auto" applies computable oblivious LUT criteria
             (per-tree k<=20, cumulative sum(2^k_t * 4) within memory budget,
             AVX2 detection with float32 SIMD only, per-tree mixed representation
-            via oblivious_hybrid), then SoA guardrails (depth<=12,
-            fill_rate>=0.5, estimated read-only bytes within budget),
-            otherwise "branch_free".
+            via oblivious_hybrid), then SoA guardrails (depth<=12; for
+            depth<=8 the fill-rate lower bound is exempt and padded leaf
+            table bytes must fit the budget, otherwise fill_rate>=0.5 and
+            estimated read-only bytes within budget), otherwise
+            "branch_free".
         group_size: Number of trees per function (None=auto, 0=no grouping, 1-100=explicit)
         accum_double: Accumulate leaf values in double while keeping leaf
             storage at float_type. Reduces float32 summation drift for all

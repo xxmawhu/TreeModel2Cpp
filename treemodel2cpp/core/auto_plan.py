@@ -28,6 +28,13 @@ EVIDENCE:
       eligible via d1_share=0.635.
     - LightGBM 437 trees (num_leaves 31/63/127): k in 1..32, k<=12 gives
       310 trees / 66,576 B; remaining trees use traversal.
+    - Depth-6 review (2026-12-25): XGBoost fill=0.3635 and LightGBM
+      fill=0.2785 were rejected by the fill-rate guardrail even though the
+      padded leaf table is only 500 * 2^6 * 4 = 128,000 B <= 262,144 B,
+      causing 1.56x/2.66x regret vs explicit soa. For max_depth <= 8 the
+      fill-rate lower bound is therefore exempt and the read-only guard is
+      applied to the padded leaf table; deeper models retain fill>=0.5 and
+      estimated_soa_bytes <= budget.
 
 DEPENDENCIES:
     Standard library only; ModelParser is imported lazily in
@@ -269,6 +276,55 @@ def _layer_condition_stats(trees: list[Any]) -> tuple[float, float]:
     return d1_layers / total_layers, sym_sum / total_layers
 
 
+def _soa_guardrails_ok(
+    *,
+    n_trees: int,
+    max_depth: int,
+    float_bytes: int,
+    fill_rate: float,
+    estimated_soa_bytes: int,
+    memory_budget_bytes: int,
+    soa_min_fill_rate: float = DEFAULT_SOA_MIN_FILL_RATE,
+    soa_max_depth: int = DEFAULT_SOA_MAX_DEPTH,
+) -> bool:
+    """Return whether the SoA guardrails admit this forest.
+
+    DESIGN: Depth cap applies to every model. For shallow forests
+    (max_depth <= 8) the fill-rate lower bound is exempt and the read-only
+    guard compares the padded leaf table (n_trees * 2^max_depth *
+    float_bytes) against the same memory budget used by dedup; deeper
+    forests keep fill_rate >= soa_min_fill_rate and estimated_soa_bytes <=
+    memory_budget_bytes. Rationale: at depth 6 the padded leaf table is
+    128,000 B for 500 trees (<= 262,144 B) while the fill-rate floor only
+    blocked the fastest method and caused 1.56x/2.66x regret.
+    """
+    if max_depth > soa_max_depth:
+        return False
+    if max_depth <= 8:
+        padded_leaf_bytes = n_trees * (1 << max_depth) * float_bytes
+        return padded_leaf_bytes <= memory_budget_bytes
+    return fill_rate >= soa_min_fill_rate and estimated_soa_bytes <= memory_budget_bytes
+
+
+def soa_guardrails_ok(
+    plan: AutoPlan,
+    *,
+    soa_min_fill_rate: float = DEFAULT_SOA_MIN_FILL_RATE,
+    soa_max_depth: int = DEFAULT_SOA_MAX_DEPTH,
+) -> bool:
+    """Public AutoPlan adapter for :func:`_soa_guardrails_ok`."""
+    return _soa_guardrails_ok(
+        n_trees=plan.n_trees,
+        max_depth=plan.max_depth,
+        float_bytes=plan.float_bytes,
+        fill_rate=plan.fill_rate,
+        estimated_soa_bytes=plan.estimated_soa_bytes,
+        memory_budget_bytes=plan.memory_budget_bytes,
+        soa_min_fill_rate=soa_min_fill_rate,
+        soa_max_depth=soa_max_depth,
+    )
+
+
 def _estimate_dedup_bytes(trees: list[Any], max_depth: int, float_bytes: int) -> int:
     """Estimate read-only bytes of the layer-dedup SoA generator.
 
@@ -459,20 +515,32 @@ def plan_auto_from_trees(
                 f"budget {budget} B), {len(traversal_indices)} traversal trees, "
                 f"avx2={avx2}, avx512={avx512}, simd={simd_enabled}"
             )
-    elif (
-        simd_enabled
-        and max_depth <= soa_max_depth
-        and fill_rate >= soa_min_fill_rate
-        and est_soa <= budget
+    elif simd_enabled and _soa_guardrails_ok(
+        n_trees=n_trees,
+        max_depth=max_depth,
+        float_bytes=float_bytes,
+        fill_rate=fill_rate,
+        estimated_soa_bytes=est_soa,
+        memory_budget_bytes=budget,
+        soa_min_fill_rate=soa_min_fill_rate,
+        soa_max_depth=soa_max_depth,
     ):
         # SoaNoPadGenerator emits AVX2 float intrinsics unconditionally, so
         # SoA requires both AVX2 and float32 (same constraint as explicit soa).
         method = "soa"
-        reason = (
-            f"soa guardrails pass: depth {max_depth}<= {soa_max_depth}, "
-            f"fill {fill_rate:.4f}>= {soa_min_fill_rate}, est {est_soa} B <= "
-            f"budget {budget} B"
-        )
+        if max_depth <= 8:
+            padded_leaf_bytes = n_trees * (1 << max_depth) * float_bytes
+            reason = (
+                f"soa guardrails pass: depth {max_depth}<= {soa_max_depth}, "
+                f"shallow depth<=8 exempts fill floor, padded leaf "
+                f"{padded_leaf_bytes} B <= budget {budget} B"
+            )
+        else:
+            reason = (
+                f"soa guardrails pass: depth {max_depth}<= {soa_max_depth}, "
+                f"fill {fill_rate:.4f}>= {soa_min_fill_rate}, est {est_soa} B <= "
+                f"budget {budget} B"
+            )
     else:
         method = "branch_free"
         reason = (
@@ -571,4 +639,5 @@ __all__ = [
     "plan_auto_from_model",
     "plan_auto_from_trees",
     "resolve_target_isa",
+    "soa_guardrails_ok",
 ]

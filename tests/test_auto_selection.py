@@ -195,16 +195,28 @@ def test_plan_soa_guardrails_and_fallback() -> None:
     assert plan.max_depth == 5
     assert plan.fill_rate == pytest.approx(1.0)
 
-    # Disable LUT cap to exercise fill-rate guardrail.
+    # Shallow sparse forests exempt the fill-rate floor and are guarded by
+    # the padded leaf table (1 * 2^5 * 4 = 128 B <= 256 KiB budget).
     sparse = _chain_tree(0, 5)
-    low_fill = plan_auto_from_trees(
+    shallow_sparse = plan_auto_from_trees(
         [sparse],
         memory_budget_bytes=256 * 1024,
         supports_avx2=True,
         k_cap_max=0,
     )
-    assert low_fill.method == "branch_free"
-    assert low_fill.fill_rate < 0.5
+    assert shallow_sparse.method == "soa"
+    assert shallow_sparse.fill_rate < 0.5
+    assert shallow_sparse.estimated_soa_bytes < 256 * 1024
+
+    # Deeper than 8 keeps the fill-rate floor and rejects sparse chains.
+    deep_sparse = plan_auto_from_trees(
+        [_chain_tree(0, 10)],
+        memory_budget_bytes=256 * 1024,
+        supports_avx2=True,
+        k_cap_max=0,
+    )
+    assert deep_sparse.method == "branch_free"
+    assert deep_sparse.fill_rate < 0.5
 
     tight_budget = plan_auto_from_trees(
         [complete], memory_budget_bytes=10, supports_avx2=True
@@ -222,6 +234,18 @@ def test_plan_soa_guardrails_and_fallback() -> None:
     )
     assert scalar_plan.method == "branch_free"
 
+    # Scalar/double targets must never offer the AVX2-only soa candidate.
+    from treemodel2cpp.core.auto_bench import feasible_candidates
+
+    scalar_complete = plan_auto_from_trees(
+        [_complete_tree(0, 5)],
+        memory_budget_bytes=256 * 1024,
+        supports_avx2=False,
+        k_cap_max=0,
+    )
+    assert scalar_complete.method == "branch_free"
+    assert "soa" not in feasible_candidates(scalar_complete)
+
     double_plan = plan_auto_from_trees(
         [complete],
         float_type="double",
@@ -229,6 +253,37 @@ def test_plan_soa_guardrails_and_fallback() -> None:
         supports_avx2=True,
     )
     assert double_plan.method == "branch_free"
+
+
+def test_plan_depth6_low_fill_admits_soa_by_padded_leaf_budget() -> None:
+    from treemodel2cpp.core.auto_bench import feasible_candidates
+
+    # 500 depth-6 chains mirror XGBoost/LightGBM depth-6 shape: fill 7/64 is
+    # far below 0.5 and estimated_soa_bytes (285,500 B) exceeds 256 KiB, but
+    # the padded leaf table is 500 * 64 * 4 = 128,000 B <= 262,144 B.
+    trees = [_chain_tree(i, 6) for i in range(500)]
+    plan = plan_auto_from_trees(
+        trees,
+        memory_budget_bytes=256 * 1024,
+        supports_avx2=True,
+        k_cap_max=0,
+    )
+    assert plan.method == "soa"
+    assert plan.fill_rate < 0.5
+    assert plan.estimated_soa_bytes > 256 * 1024
+    assert "shallow depth<=8" in plan.reason
+    assert "soa" in feasible_candidates(plan)
+
+    # A shallow forest whose padded leaf table exceeds the budget is rejected.
+    too_many = [_chain_tree(i, 6) for i in range(1100)]
+    rejected = plan_auto_from_trees(
+        too_many,
+        memory_budget_bytes=256 * 1024,
+        supports_avx2=True,
+        k_cap_max=0,
+    )
+    assert rejected.method == "branch_free"
+    assert "soa" not in feasible_candidates(rejected)
 
 
 def test_plan_mixed_k_all_lut_uses_hybrid_without_padding() -> None:

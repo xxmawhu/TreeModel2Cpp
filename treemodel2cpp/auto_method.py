@@ -235,7 +235,9 @@ def select_method(
          12 until the curve fits; uniform-k forest -> oblivious_simd/scalar,
          mixed-k forest -> oblivious_hybrid per-k groups (oblivious_simd only
          when padded bytes fit the budget), subset -> oblivious_hybrid.
-       - SoA guardrails: max_depth <= 12, fill_rate >= 0.5, estimated
+       - SoA guardrails: max_depth <= 12; for max_depth <= 8 the fill-rate
+         lower bound is exempt and padded leaf table bytes <= memory budget
+         apply, while deeper models keep fill_rate >= 0.5 and estimated
          read-only bytes within memory budget.
        - Dedup eligibility: d1_share >= 0.5 or (fill_rate >= 0.5 and
          symmetry_score >= 0.8), plus max_depth <= 12, float32, AVX2 and

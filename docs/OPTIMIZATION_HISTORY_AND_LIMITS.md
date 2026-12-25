@@ -2,6 +2,13 @@
 
 本文档记录 treemodel2cpp 推理性能优化的完整过程、已实测结论、失败方案与已知边界，并提供其他机器复现、对比和合并结果的统一流程。历史文档（`ADVANCED_METHODS.md`、`METHOD_BEST_SCENARIOS.md`、`treemodel2cpp_benchmark_summary.md`）中的旧数值来自不同模型/硬件/编译口径，不能与本文表格直接比较。
 
+## 编号、术语与指标约定
+
+- 实验编号统一用 E 编号：E1 预广播 + blend 特征供给，E2 层条件去重，E3 去重与 blend 纳入生成器和 `auto`，E4 跨样本批量吞吐，E5 尾延迟来源，E6 双精度累加折中（含 `partial4`），E7 构建期微基准替代静态选型，E8 查找表压缩与部分对称化，E9 近似路线。单点实验 S2/S4/S5/S6/S7/S9 与依赖链诊断 P6 保留在阶段 5B。方案一指定静态规则选型，方案二指目标机构建期微基准选型（`auto_bench.py`），正文不再使用 P1~P5 占位编号。
+- 正文接口名写全称（`oblivious_simd_blend_regroup`、`oblivious_hybrid_blend_regroup` 等）；表格可简写，简称在表注定义：`blend_regroup` 指 `oblivious_simd_blend_regroup`（混合 k 表注另行说明），`hybrid_regroup` 指 `oblivious_hybrid_blend_regroup`。
+- 中文指标名统一：填充率（fill，总叶数 / (树数 × 2^max_depth)）、最大 k（max k，单棵树唯一 `(feature, threshold)` 对数上限）、distinct 特征数 `d`（同一树组同一层出现的不同特征数）、只读字节（`.rodata`）。
+- 实验代号 E1~E9、S2~S9、P6 在正文直接使用；表格中的 `ymm8`/`ymm16`/`zmm16` 分别指 256 位 8 树组、256 位 16 树组、512 位 16 通道生成器。
+
 ## 统一基准口径
 
 以下口径是本文所有表格与 `tools/benchmark_variants.py` 的默认口径：
@@ -12,10 +19,11 @@
   - 对照：LightGBM `num_boost_round=500, max_depth=6, num_leaves=64, learning_rate=0.1, seed=42, num_threads=1, min_child_samples=20, min_sum_hessian_in_leaf=0, min_split_gain=0`（499 棵深度 6 + 1 棵深度 5；旧配置 `num_leaves=31/63/127` 未设 `max_depth`，实际最大深度 15）
   - 历史名称 `lightgbm_31/63/127` 保留旧参数（未设 `max_depth`、默认 Hessian 下限），仅用于复现旧表；新基准默认模型为 `catboost,xgboost,lightgbm_d6`
 - 编译：`g++ -std=c++17 -O3 -march=native -mavx2 -fno-omit-frame-pointer`（生产 `build_so` 的候选 flag 可能不同，对比时必须使用同一组 flag）
-- 计时：`taskset -c 0`，C++ `clock_gettime(CLOCK_MONOTONIC)` 逐样本计时，每轮 100 样本，预热 200 轮全量，3 次独立重复，每次 2000 轮 × 100 样本
-- 指标：单样本耗时 / 树数得到 ns/tree；报告 p50、p99、max 的 3 次重复中位数；不扣循环基线
-- 正确性：与 Python 框架 raw score 对比 max_abs_err（float32 输出允许 < 1e-4），并检查 objdump 指令计数（`vgather*`、`vblendvps`）与 `.rodata` 字节数
-- 机器信息必须随结果记录：CPU 型号、SMT 状态、scaling_governor、perf_event_paranoid、g++ 版本、CPU 绑核与兄弟核负载
+- 计时：`taskset -c 0`，C++ `clock_gettime(CLOCK_MONOTONIC)` 逐样本计时，每轮 100 样本，预热 200 轮全量，3 次独立重复，每次 2000 轮 × 100 样本；同时记录每次重复的 min/max 区间与兄弟核忙占比
+- 指标：单样本耗时 / 树数得到 ns/tree；报告 p50、p99、max 的 3 次重复中位数；不扣循环基线；差异小于 3 次重复区间的格子在区间表中标注为不可区分
+- 正确性：与 Python 框架 raw score 对比 max_abs_err（float32 输出允许 < 1e-4），并检查 objdump 指令计数（`vgather*`、`vblendvps`、向量/标量总指令数）与 `.rodata` 字节数；误差统计扩展到全部 569 个 breast_cancer 样本与 10,000 个压力样本，报告最大值与 99.9 分位
+- 机器信息必须随结果记录：CPU 型号、lscpu 关键字段（Thread(s) per core、Core(s) per socket、Socket(s)）、SMT 状态、scaling_governor、perf_event_paranoid、g++ 版本、CPU 绑核与测量期间兄弟核忙占比
+- 两台主测机器 lscpu：本地 AMD EPYC 7543 128 线程（Thread(s) per core=2、Core(s) per socket=32、Socket(s)=2、L1d 2 MiB×64、L2 32 MiB×64、L3 512 MiB×16）；AWS Intel Xeon Platinum 8375C 2 vCPU（Thread(s) per core=2、Core(s) per socket=1、Socket(s)=1，两个 vCPU 为同一物理核的两个 SMT 线程）。兄弟核忙占比：本地表 24 中位 0~0.101，空闲重测 ≤0.101；AWS 表 25 ≤0.027
 
 ## 优化演进过程
 
@@ -97,7 +105,15 @@ max 位置分布分散（单个样本成为每轮最大值的占比 0.48%~1.62%�
 | double（生产 accum_double） | 3.466 | 5.128 | 637.434 | 151,872 | 8.444e-08 | accum_double |
 | partial4 | 3.206 | 21.360 | 1266.356 | 151,872 | 1.943e-06 | vgather=6, vmovss=17 |
 
-partial4 误差 1.943e-06 未接近 8.444e-08，p50 也未达到 ≤3.15 的判据，且 p99/max 退化。结论：不接入 partial4，保持 `accum_double` 为显式可选参数。
+上表 p99 21.360 与 max 1266.356 来自兄弟核繁忙口径；E5 已证明本机 p99/max 主要由 SMT 兄弟核干扰主导。在兄弟核空闲条件（忙占比 ≤0.15，double 组单次最高 0.143）重测 3 次重复：
+
+| 变体 | p50 中位 [min,max] | p99 中位 [min,max] | max 中位 | 只读字节 | 最大绝对误差 |
+|------|--------------------|--------------------|----------|----------|--------------|
+| float32（生产 `oblivious_simd`） | 3.166 [3.166, 3.166] | 4.710 [4.468, 4.948] | 135.954 | 151,872 | 2.786e-06 |
+| double（`accum_double`） | 3.466 [3.448, 3.486] | 5.108 [4.388, 7.716] | 104.918 | 151,872 | 8.444e-08 |
+| `partial4` | 3.186 [3.186, 3.186] | 3.368 [3.366, 4.248] | 110.808 | 151,872 | 1.943e-06 |
+
+空闲重测后 `partial4` 的 p99 与 float32 比值 3.368/4.710=0.715，低于判据 1.5 倍；p50 3.186 接近 float32 的 3.166（+0.6%），最大绝对误差 1.943e-06 介于 float32 的 2.786e-06 与 double 的 8.444e-08 之间。按评论建议将其重新评估为「精度优于 float32、延迟接近 float32」的可选中间项，但默认仍保持 float32，不改变 `accum_double` 显式参数入口；表中淘汰依据仅适用于原兄弟核繁忙口径。max 仍受调度抖动影响，不作为该变体的淘汰判据。
 
 ### 阶段 5B：单样本单点实验（S2/S4/S5/S7/S9/P6）
 
@@ -111,13 +127,13 @@ partial4 误差 1.943e-06 未接近 8.444e-08，p50 也未达到 ≤3.15 的判�
 - **S7 多线程森林切分（不设为默认）**：500/1000/5000 树 × N=1/2/4 × 绑核/不绑核 × 3 次，全部方案与单线程最大绝对差=0。p99 改善 ≥1.5 倍仅 1000 树不绑核 N=2（9.057→5.841，1.55 倍）与 5000 树不绑核 N=4（7.694→4.198，1.83 倍）；绑核组 p99 全部恶化（500 树 N=1 5.03→N=2 18.052→N=4 21.14，5000 树 N=1 7.416→N=2 25.137→N=4 19.442），max 抖动达数微秒；不设为默认、不新增多线程 API。
 - **S9 按层去重（初版）**：CatBoost 每层 d_i 均为 d=1，dedup p50/p99 2.524/3.788、rodata 143,308 B、err 9.949e-6，快于 oblivious_simd 3.146/4.788 与 soa 285,760 B；compact 5.09/11.18、160,528 B。旧配置 LightGBM（未设 max_depth，实际全局深度 15>12）不可生成，hybrid 基线 2.522/2.453/3.622，dedup_compact 18.62/18.32/18.52、~2.48~2.50 MB 更慢；设 `max_depth=6` 后 SoA 可生成且实测最快（见阶段 7 深度 6 重测）。XGBoost 旧浅树 soa 4.168/141,760 B、dedup 5.43、compact 3.648、hybrid 1.282 最快。后续阶段 1~2 将去重与 blend 纳入生成器与 benchmark 候选。
 
-### 阶段 5C：批量、构建期微基准、LUT 压缩与近似路线（E4/P7、E7、E8、E9）
+### 阶段 5C：批量、构建期微基准、LUT 压缩与近似路线（E4、E7、E8、E9）
 
-- **E4/P7 跨样本批量（1000 树、100 特征、500 样本）**：
+- **E4 跨样本批量（1000 树、100 特征、500 样本）**：
   - depth=6 单样本 p50/p99：soa 5400/12763、跨样本 AVX2 8 通道（xs）5520/11832 ns/sample；批量 1/16/100/500 的 ns/sample：soa 5216.5/5358.7/5149.3/5216.3，xs 4436.1/966.1/1127.7/993.2。
   - depth=10 单样本 p50/p99：soa 13054/30667、xs 7794/17423；批量 soa 14538.4/13027.7/13282.9/13320.3，xs 8788.8/2304.5/2664.6/2443.7；max_abs_diff=0；rodata d6 571,172/304,032 B、d10 9,211,172/4,176,032 B。
   - 批量 ≥16 时 xs 吞吐快约 4.6~5.7 倍（depth 6 4.6~5.4、depth 10 5.0~5.7）；单样本延迟与 SoA 接近或更低。16 通道 AVX-512 当时因本机 Zen3 无 AVX-512 记 BLOCKED（阶段 6 已解锁硬件）。
-- **E7 构建期微基准替代静态 auto**：96 配置网格静态 auto regret（选中耗时/最优耗时）min 1.0 / p50 1.645 / p95 2.758 / max 3.253，49/96 超 1.5；最坏 T=100 D=4 nl=31 F=200（auto=soa 2621.6 vs branch_free 805.9）。接入 `auto_bench.py` 后真实模型：LightGBM_31/63/127=oblivious_hybrid，regret 1.0/1.0/1.006；CatBoost=oblivious_simd，1.0；XGBoost 由静态 oblivious_simd 7.976 改 branch_free（regret 9.043→1.0）。合成 16 配置子集在方案二代理引擎 max regret 2.818，因 auto_bench 测生产生成器而网格用简化代理引擎，口径不同，不作为生产失败。新增 `oblivious_hybrid` 候选与测试。
+- **E7 构建期微基准替代静态 auto**：96 配置网格静态 auto regret（选中耗时/最优耗时）min 1.0 / p50 1.645 / p95 2.758 / max 3.253，49/96 超 1.5；最坏 T=100 D=4 nl=31 F=200（auto=soa 2621.6 vs branch_free 805.9）。接入 `auto_bench.py` 后真实模型：LightGBM_31/63/127=oblivious_hybrid，regret 1.0/1.0/1.006；CatBoost=oblivious_simd，1.0；XGBoost 由静态 oblivious_simd 7.976 改 branch_free（regret 9.043→1.0）。合成 16 配置子集在构建期微基准代理引擎 max regret 2.818，因 auto_bench 测生产生成器而网格用简化代理引擎，口径不同，不作为生产失败。新增 `oblivious_hybrid` 候选与测试。
 - **E8 LUT 压缩与部分对称化**：
   - CatBoost（k_hist `{6:500}`、entries 32,000、不同叶值 8,926）：dense p50/p99 4.028/11.380、err 2.786e-6、rodata 150,016 B；packed 4.568/11.702、90,592 B；twolevel 3.828/8.878、149,824 B；partial_j2/3/4 12.884/10.400/7.292、err 9.949e-6、rodata 267,584/271,552/275,552 B。
   - LightGBM_31（437 树、k 1~30、LUT 310 树）：dense 1.648/2.003/1.263e-6/69,576 B、packed 1.777/2.326/22,536 B、twolevel 2.068/2.458/27,688 B；LightGBM_63 真实重塑（min_child_samples=5、373 树、k 1~62、LUT 267 树、entries 13,474、不同叶值 702）：dense 1.086/1.727/1.302e-6/56,384 B、packed 1.161/1.876/18,432 B、twolevel 2.176/2.551/21,024 B；LightGBM partial 无 top-j uniform 树 unavailable。
@@ -322,8 +338,87 @@ sudo -n bash -c 'echo -1 > /proc/sys/kernel/perf_event_paranoid; perf stat -e cy
 1. **XGBoost `branch_free` 旧值 0.882 的根因**：旧脚本使用 XGBoost 默认 `min_child_weight=1`，500 棵树中 370 棵退化为深度 1 树桩（平均叶数 2.964，最大深度 5），`branch_free` 实际测的是浅树。改为 `min_child_weight=0, lambda=0` 后 500 棵树全部深度 6（平均叶数 23.27，fill 0.364，`.rodata` 21,396 B），同口径 `branch_free` 为 8.016/18.554，SoA 为 5.150/5.950，SoA p50 快 1.56x，旧值不能代表深度 6。
 2. **LightGBM 深度修正**：旧配置 `num_leaves=31/63/127` 未设 `max_depth`，实际最大深度 15，故旧表记作“depth 15>12 无法运行 SoA”。设 `max_depth=6, num_leaves=64, min_child_samples=20, min_sum_hessian_in_leaf=0, min_split_gain=0` 后 499 棵深度 6 + 1 棵深度 5（fill 0.279，max k=23），SoA 可生成并实测 5.110/6.212，是三者中最快；`oblivious_hybrid` 13.606/18.596、`oblivious_hybrid_blend_regroup` 13.624/18.134、`branch_free` 14.546/19.236，均慢于 SoA，故“LightGBM 无法运行 SoA”仅适用于未限制深度的 legacy 配置。
 3. **CatBoost 500 树 depth=6**：SoA 5.090/5.632，`oblivious_simd_blend_regroup` 与 `oblivious_hybrid_blend_regroup` 均为 1.122/1.222，相对 SoA p50 快 4.54x（降幅 78.0%）；`soa_dedup_blend` 2.384/2.504 次之。
-4. **不可用与 auto 护栏**：XGBoost/LightGBM 深度 6 的最大 k 分别为 33/23，超过 oblivious LUT 的 k≤20 限制，`oblivious_simd`、`oblivious_scalar`、`oblivious_simd_blend_regroup` 不可用；`oblivious_hybrid*` 可生成，但 XGBoost 仅 2/500 棵、LightGBM 仅 20/500 棵树进入 k≤12 的 LUT，其余遍历树主导延迟，整体慢于 SoA。XGBoost/LightGBM 填充率 0.364/0.279 低于 `auto` 的 SoA 候选护栏 `fill>=0.5`，因此默认 `auto` 不会把 `soa` 放入候选；显式 `method="soa"` 在 `max_depth=6<=12` 下可直接生成并实测最快。
-5. 全部已测方法 `n_gt_1e4=0`，最大绝对误差 1.91e-6~7.80e-5；三个模型同一轮基准中解析并校验树数与最大深度，结果 JSON `.var/bench/results-depth6-zen3.json` 存档（运行时不入库）。
+4. **不可用与 auto 护栏**：XGBoost/LightGBM 深度 6 的最大 k 分别为 33/23，超过 oblivious LUT 的 k≤20 限制，`oblivious_simd`、`oblivious_scalar`、`oblivious_simd_blend_regroup` 不可用；`oblivious_hybrid*` 可生成，但 XGBoost 仅 2/500 棵、LightGBM 仅 20/500 棵树进入 k≤12 的 LUT，其余遍历树主导延迟，整体慢于 SoA。旧填充率护栏（填充率≥0.5）使 XGBoost/LightGBM 深度 6 的 `auto` 不含 `soa`，旧配置最大遗憾 1.006 只适用于旧模型配置；现已改为 `max_depth≤8` 豁免填充率下限、按补齐后叶数组（500×2^6×4=128,000 B ≤ 256 KiB 预算）判断，深度 6 三模型 `auto` 均纳入 `soa`（E7 重跑详见阶段 7 自动选型节）。
+5. 全部已测方法 `n_gt_1e4=0`；100 样本口径最大绝对误差 1.91e-6~7.80e-5，扩展统计见下方“重复区间、兄弟核条件与误差扩展”。三个模型同一轮基准中解析并校验树数与最大深度，结果 JSON `.var/bench/results-depth6-zen3.json` 存档（运行时不入库）。
+
+表 24 与表 25 中两个 `blend_regroup` 方法的延迟与只读字节完全相同（Zen3 1.122/1.222、138,656 B；AWS 0.986/1.052 附近），原因是深度 6 CatBoost 全部树最大 k=6，`oblivious_simd_blend_regroup` 与 `oblivious_hybrid_blend_regroup` 生成同一份数据表与同一份循环代码，混合生成器仅多一层子命名空间包装（逐数组对比 `gfi`/`gth`/`glv` 全相等，仅 header 命名空间不同）。混合 k 森林中两条路径才分化，见阶段 7“混合 k 对照”。三个模型的 `soa` 只读字节同为 285,760 B 由补齐到 2^max_depth 决定，只与树数和最大深度有关，与填充率无关（CatBoost 100%、XGBoost 36.4%、LightGBM 27.9%）。XGBoost 的 `oblivious_hybrid` 与 `oblivious_hybrid_blend` 同为 38,112 B，因为混合 k 下 blend 只改变特征供给方式，不改变 LUT/树表结构。
+
+#### 重复区间、兄弟核条件与误差扩展
+
+两台机器的 lscpu 关键字段与测量期间兄弟核忙占比：本地 AMD EPYC 7543 128 线程，Thread(s) per core=2、Core(s) per socket=32、Socket(s)=2，表 24 各方法 3 次重复中兄弟核忙占比中位 0~0.101；AWS Xeon Platinum 8375C 2 vCPU，Thread(s) per core=2、Core(s) per socket=1、Socket(s)=1，表 25 兄弟核忙占比 ≤0.027（测量方法沿用 E5 的兄弟核探针）。两张表每格 3 次重复的 min/max 区间（ns/tree）：
+
+| 模型 | 方法 | Zen3 p50 中位 [min,max] | Zen3 p99 中位 [min,max] | AWS p50 中位 [min,max] | AWS p99 中位 [min,max] |
+|------|------|-------------------------|-------------------------|------------------------|------------------------|
+| CatBoost | branch_free | 8.356 [8.276,8.776] | 14.486 [14.166,14.708] | 6.224 [6.196,6.224] | 12.572 [12.534,12.884] |
+| CatBoost | soa | 5.09 [5.01,5.13] | 5.632 [5.19,6.032] | 6.712 [6.712,6.732] | 6.85 [6.846,7.016] |
+| CatBoost | soa_dedup | 2.546 [2.546,2.546] | 2.704 [2.684,2.926] | 3.208 [3.194,3.21] | 3.27 [3.26,3.278] |
+| CatBoost | soa_dedup_blend | 2.384 [2.384,2.386] | 2.504 [2.504,2.784] | 2.15 [2.146,2.21] | 2.236 [2.188,2.256] |
+| CatBoost | oblivious_simd | 3.146 [3.146,3.146] | 3.326 [3.306,3.348] | 2.142 [2.142,2.144] | 2.174 [2.17,2.174] |
+| CatBoost | oblivious_scalar | 3.126 [3.124,3.126] | 3.266 [3.266,3.286] | 3.198 [3.196,3.198] | 3.214 [3.212,3.216] |
+| CatBoost | oblivious_hybrid | 3.164 [3.146,3.166] | 3.326 [3.306,3.346] | 2.146 [2.144,2.148] | 2.178 [2.172,2.18] |
+| CatBoost | oblivious_hybrid_blend | 1.482 [1.482,1.484] | 1.584 [1.582,1.602] | 1.244 [1.242,1.256] | 1.254 [1.254,1.272] |
+| CatBoost | oblivious_simd_blend_regroup | 1.122 [1.122,1.122] | 1.222 [1.202,1.242] | 0.982 [0.98,0.984] | 1.044 [1.036,1.048] |
+| CatBoost | oblivious_hybrid_blend_regroup | 1.122 [1.122,1.142] | 1.222 [1.202,1.242] | 0.986 [0.986,0.992] | 1.052 [1.05,1.056] |
+| XGBoost | branch_free | 8.016 [7.974,8.496] | 18.554 [18.454,19.758] | 5.352 [5.35,5.37] | 15.42 [15.35,15.494] |
+| XGBoost | soa | 5.15 [5.13,5.15] | 5.95 [5.85,6.052] | 6.658 [6.658,6.662] | 6.904 [6.852,6.92] |
+| XGBoost | soa_dedup | 6.914 [6.912,6.932] | 7.074 [7.072,7.614] | 8.612 [8.586,8.618] | 8.936 [8.886,12.334] |
+| XGBoost | soa_dedup_blend | 6.614 [6.612,6.654] | 6.774 [6.754,6.892] | 8.354 [8.348,8.4] | 8.704 [8.678,8.736] |
+| XGBoost | oblivious_hybrid | 8.316 [8.254,8.336] | 19.476 [19.416,19.538] | 5.26 [5.242,5.262] | 15.346 [15.228,15.396] |
+| XGBoost | oblivious_hybrid_blend | 8.076 [8.034,8.176] | 19.136 [18.876,19.256] | 5.248 [5.24,5.264] | 15.362 [15.27,15.396] |
+| XGBoost | oblivious_hybrid_blend_regroup | 8.096 [8.094,8.376] | 19.036 [18.994,19.476] | 5.254 [5.24,5.26] | 15.314 [15.31,15.388] |
+| LightGBM | branch_free | 14.546 [14.526,14.588] | 19.236 [19.116,21.54] | 14.564 [14.47,14.574] | 20.462 [20.432,20.866] |
+| LightGBM | soa | 5.11 [5.09,5.15] | 6.212 [5.29,8.756] | 6.754 [6.748,6.768] | 6.978 [6.958,6.99] |
+| LightGBM | soa_dedup | 6.814 [6.812,6.832] | 6.972 [6.954,7.014] | 8.69 [8.686,8.764] | 9.014 [8.994,9.096] |
+| LightGBM | soa_dedup_blend | 6.552 [6.552,6.692] | 6.914 [6.714,7.596] | 8.35 [8.34,8.378] | 8.76 [8.712,8.812] |
+| LightGBM | oblivious_hybrid | 13.606 [13.586,13.726] | 18.596 [18.414,18.636] | 14.214 [14.172,14.246] | 19.498 [19.342,19.706] |
+| LightGBM | oblivious_hybrid_blend | 13.986 [13.926,14.006] | 18.596 [18.556,19.698] | 14.228 [14.228,14.39] | 19.594 [19.378,19.776] |
+| LightGBM | oblivious_hybrid_blend_regroup | 13.624 [13.586,13.666] | 18.134 [17.994,20.618] | 14.294 [14.228,14.426] | 19.612 [19.388,21.062] |
+
+区间重叠、差异小于区间的 p50 对（表中标注为不可区分）：Zen3 上 CatBoost `oblivious_simd_blend_regroup` 与 `oblivious_hybrid_blend_regroup` 同为 1.122；`oblivious_simd` 与 `oblivious_hybrid` 区间重叠（3.146 对 3.164）；XGBoost `branch_free`（8.016 [7.974,8.496]）与 `oblivious_hybrid`（8.316）、`oblivious_hybrid_blend`（8.076）、`oblivious_hybrid_blend_regroup`（8.096）区间两两重叠，三个 hybrid 变体彼此区间也重叠；LightGBM `oblivious_hybrid`（13.606）、`oblivious_hybrid_blend`（13.986）与 `oblivious_hybrid_blend_regroup`（13.624）区间重叠。AWS 上 XGBoost `branch_free` 与三个 hybrid 变体、LightGBM 三个 hybrid 变体区间均重叠；`blend_regroup` 与 `hybrid_blend_regroup` 在 CatBoost 上差异（0.004）小于区间。
+
+兄弟核空闲条件重测（Zen3，每配置 9 次运行即 3 次调用 × 3 次重复，忙占比 ≤0.101；AWS 表 25 本身即忙占比 ≤0.027 的空闲口径）：
+
+| 模型 | 方法 | 原表 p99（忙） | 空闲重测 p99 中位 [min,max] | 空闲重测 p50 |
+|------|------|----------------|-----------------------------|--------------|
+| CatBoost | oblivious_simd_blend_regroup | 1.222 | 1.242 [1.222,1.244] | 1.122 |
+| CatBoost | oblivious_hybrid_blend_regroup | 1.222 | 1.262 [1.222,2.184] | 1.122 |
+| CatBoost | soa | 5.632 | 5.310 [5.250,5.390] | 5.130 |
+| CatBoost | oblivious_scalar | 3.266 | 3.266 [3.266,5.570] | 3.126 |
+| XGBoost | branch_free | 18.554 | 18.776 [18.714,18.856] | 8.036 |
+| XGBoost | soa | 5.950 | 6.112 [5.890,7.976] | 5.150 |
+| XGBoost | oblivious_hybrid_blend_regroup | 19.036 | 19.036 [18.976,19.136] | 8.134 |
+| LightGBM | branch_free | 19.236 | 18.796 [18.654,21.800] | 13.946 |
+| LightGBM | soa | 6.212 | 5.350 [5.290,7.174] | 5.110 |
+| LightGBM | oblivious_hybrid | 18.596 | 20.518 [19.658,20.980] | 13.866 |
+| LightGBM | oblivious_hybrid_blend_regroup | 18.134 | 20.138 [19.276,21.058] | 14.046 |
+
+AWS 表 25 空闲口径 p99：CatBoost `oblivious_simd_blend_regroup` 1.044、`oblivious_hybrid_blend_regroup` 1.052、`soa` 6.850；XGBoost `soa` 6.904、`branch_free` 15.420、`oblivious_hybrid_blend_regroup` 15.314；LightGBM `soa` 6.978、`branch_free` 20.462、`oblivious_hybrid_blend_regroup` 19.612。两表 p99 均在新口径下重测，原表与空闲口径差异在调度抖动范围内，但跨机比较仍只能同机同口径。
+
+误差统计从 100 个样本扩展到全部 569 个 breast_cancer 样本与 10,000 个生成压力样本（报告 max / 99.9 分位）：本地 569 样本总体 max 8.73e-5（LightGBM `soa*`）、99.9 分位 8.33e-5；10,000 压力样本总体 max 8.50e-5、99.9 分位 7.61e-5；AWS 569 样本总体 max 8.73e-5、99.9 分位 8.03e-5，10,000 压力样本 max 8.50e-5。全部 `n_gt_1e4=0`，最坏值距 1e-4 门限 1.15 倍余量。逐方法误差明细在 `.var/round5/sibling_lscpu_error.json` 的 `error_stats_local`/`error_stats_aws`（运行时不入库）。
+
+#### 混合 k 对照（depth 4 与 depth 6 各 250 棵）
+
+为验证 hybrid 路径真正起作用的区间，构造 500 棵树中 250 棵 k=4、250 棵 k=6 的 CatBoost 混合森林（同一 breast_cancer 划分，独立 ctypes 569 样本误差口径），两条 `blend_regroup` 路径才分化：
+
+| 方法 | p50 中位 [min,max] | p99 中位 [min,max] | 只读字节 (B) | 569 样本最大误差 |
+|------|--------------------|--------------------|--------------|------------------|
+| `oblivious_simd_blend_regroup`（补齐到 k=6） | 1.404 [1.404,1.404] | 1.524 [1.522,2.506] | 141,636 | 9.03e-06 |
+| `oblivious_hybrid_blend_regroup`（按 k 分组不补齐） | 1.262 [1.262,1.262] | 1.624 [1.524,2.506] | 92,300 | 5.97e-06 |
+| `oblivious_hybrid_blend` | 1.584 [1.584,1.584] | 1.702 [1.702,1.702] | 92,112 | 6.49e-06 |
+| `oblivious_hybrid` | 2.706 [2.706,2.706] | 2.846 [2.846,2.846] | 99,904 | 6.49e-06 |
+
+混合 k 时 `oblivious_hybrid_blend_regroup` 按 k 分组，不把小 k 树补齐到最大 k（本例只读字节少 34.8%），且 k=4 组层数更短，p50 快 1.404→1.262；全部树同 k（如 depth 6 CatBoost）时两者生成等价数据表，仅 `hybrid` 多一层子命名空间包装（`gfi`/`gth`/`glv` 数组逐项相等）。因此 hybrid 路径在「森林内同时存在多种 k」或「小 k 树也会被补齐到 max k 导致 padded 字节超预算」时起作用；同 k 森林用 `oblivious_simd_blend_regroup` 即可。
+
+#### 其他已排除方向与消融结论
+
+- **消融与指令计数（E 后续，CatBoost 500 树 `oblivious_simd_blend_regroup` 基线 1.122/1.582）**：索引换常数 0.620/0.702（p50 降 44.7%，未达 50% 阈值）；LUT 值换常数但保留 gather 1.062/1.644（降 39.7%，达到 ≥30% 阈值，说明 LUT 布局仍有空间）；特征向量换常数 0.760/1.002（降 32.3%，达到 ≥30% 阈值，说明扩大树组或减少 distinct 特征有方向价值）；去掉 gather 改常量累加 0.640/0.680；只读字节与常量累加 11,684 B。objdump 内层循环基线共 5,678 条（向量 3,141 / 标量 2,537；`vblendvps` 538、`vcmp` 281、`vpor` 258、`vpand` 285、`vaddss` 500、`vmovss` 61、`vgather` 0），四条约束下无单一占比 ≥50% 的瓶颈，主因是索引链与特征供给共同构成。
+- **LUT gather 三变体**：`vgatherdps` 1.222/1.364、8 标量 load + insert 1.222/1.622、4 `vinsertps` + 4 load 1.162/1.302，三者 p50 均高于现状 1.122，且误差 3.27e-6 与现状 3.99e-6 不同（求和顺序/指令差异），不接入；objdump 分别 `vgather=62`、`vinsertps=248`、`vinsertps=372/vmovss=505`。
+- **索引链优化**：当前 blend 每层循环已把索引累加保持在向量域（`vpor`/`vpand`，objdump 无 `vmovmskps` 标量移位）。方案一「向量域索引累加 + 阈值向量预载」实测 p50 1.122、p99 1.484，无收益；方案二「两层合并索引」p50 1.082 但 p99 2.244 退化，不接入。组间交错 `interleave2` p50 1.122/p99 1.624 无收益。
+- **16/32 树组静态统计**：16 树组 mean d=3.946、p50=4、p90=7、max=11，per-tree blend 次数 1.096（8 树组 1.084）；32 树组 mean d=6.467、p50=6、p90=12、max=15，per-tree blend 0.984。判据 d_16 明显低于 3.3 且 p50 低于 1.122 才接入，实测 d_16 高于阈值、未实现。
+- **相同结构树对与死层**：breast_cancer 全部 569 行、float32 特征/阈值、特征值域有界前提下，六层 `(feature, threshold)` 完全相同的树对为 5,758/124,750=4.62%（最大单组 103 对），低于 10% 判据；某层阈值落在特征取值域外、所有样本走同一侧的死层为 0/3,000=0%。统计所用样本范围与前提已写明，不实现折叠。
+- **定点量化**：Q24 全 569 样本决策翻转 1/1,707,000（5.86e-7），且 Q24 值域在 int32 溢出值 63,277 个；Q16 round 翻转 202/1,707,000、trunc 189；100 测试样本 Q24 1/300,000、Q16 24/26。翻转非 0，不实现。
+- **叶值压缩 + 每树 64 位掩码 popcount rank**：XGBoost 叶值数组可约 128,000→46,000 B，但 SoA 总只读 285,760 B 已在 L2 内，映射仍为 O(2^d)，popcount 开销可能抵消；只在只读数据段有硬预算时实现，当前不实现、不改变延迟现状（也不劣于现状 3%）。
+- **标量目标深度 6 实测**（`-O3 -march=x86-64 -mno-avx -mno-avx2`，3 次重复中位数）：CatBoost `auto` 选 `oblivious_scalar`（3.308/5.890，ro 152,000 B，err 9.949e-6），`branch_free` 8.856/15.030；XGBoost `auto` 选 `oblivious_hybrid`（8.214/19.876，38,032 B，5.722e-5），`branch_free` 8.274/20.018；LightGBM `auto` 选 `oblivious_hybrid`（14.186/19.616，278,120 B，9.898e-6），`branch_free` 15.710/22.282。Scalar 列见选用建议表。
 
 #### 深度 6 生产方法 AWS Ice Lake 实测与跨 CPU 差异归因
 
@@ -368,18 +463,20 @@ AWS 全部组合 `n_gt_1e4=0`，`max_abs_err` 与本地一致（1.91e-6~7.80e-5�
 
 方法普适性结论：**机制跨 CPU 成立**（预广播 blend 特征供给在两个 CPU 上均快于 gather；CatBoost 上 regroup 在 Zen3 与 AWS 均进一步降低 p50；LightGBM 上 SoA 排序一致），但**绝对延迟与候选排序依赖目标 CPU、编译器和运行环境**（XGBoost 在 Zen3 选 SoA、在 AWS 选 `branch_free`/hybrid），因此生产默认 `auto` 必须在目标机器做构建期微基准，而不能写死全局最快方法。
 
-深度 6 方法选用建议（依据上表同机实测）：
+深度 6 方法选用建议（先查 `analyze_auto_selection` 输出的四个量：填充率、对称度、`d1_share`、最大 k）：
 
-| 场景 | 推荐方法 | 取舍与依据 |
-|------|----------|------------|
-| 对称树、全树同 k≤20、fill≈1、float32+SIMD | `oblivious_simd_blend_regroup`；k 混合用 `oblivious_hybrid_blend_regroup` | CatBoost Zen3 1.122/1.222、AWS 0.986/1.054；`.rodata` 138,656 B 比 `oblivious_simd` 少 8.7%；`oblivious_hybrid_blend` 慢 1.32x，`soa_dedup_blend` 慢 2.12x |
-| 非对称树、depth≤12、fill 中等、float32+SIMD | `soa`（显式传入；`auto` 的 fill≥0.5 护栏不收 SoA） | XGBoost Zen3 5.150/5.950、AWS 6.662/6.926；LightGBM Zen3 5.110/6.212、AWS 6.764/6.954；LightGBM 替代方法慢 2.66~2.85x |
-| 仅追 p50 且目标为 Ice Lake（XGBoost） | `oblivious_hybrid_blend`（AWS 5.252 略快于 `soa` 6.662） | p99 15.188 高于 `soa` 6.926；Zen3 上 `soa` 5.150 明显更快，跨 CPU 稳定选 `soa` |
-| p99 尾延迟敏感或跨 CPU 稳定 | `soa`；CatBoost 选 `oblivious_simd_blend_regroup` | XGBoost p99 Zen3 5.950、AWS 6.926；LightGBM 6.212/6.954；CatBoost 最快方法 p99 1.222/1.054 最低 |
-| 只读体积或 I-cache 受限 | `branch_free`（CatBoost 36,508 B；XGBoost 21,396 B；LightGBM 35,332 B） | 任意深度可用、无 LUT；延迟非最低：CatBoost p50 为最快 7.45x，LightGBM 为 `soa` 2.85x |
-| 无 AVX2 或 float64 目标 | CatBoost `oblivious_scalar`；XGBoost/LightGBM `branch_free` 或 `oblivious_hybrid` | CatBoost `oblivious_scalar` Zen3 3.126/3.266、AWS 3.200/3.216；XGBoost/LightGBM max k>20 无 `oblivious_scalar`；LightGBM `oblivious_hybrid` 13.606/18.596 略快于 `branch_free` 14.546/19.236，XGBoost 相反 |
-| 高对称或高去重森林且需 SoA 兼容路径 | `soa_dedup_blend` | CatBoost Zen3 2.384/2.504、AWS 2.144/2.194，仍慢于 blend_regroup；XGBoost/LightGBM 上 `soa_dedup*` 慢于 `soa` |
-| 不逐年手选方法 | `auto` | 静态护栏加目标机构建期微基准；CatBoost 选 `oblivious_simd` 候选，XGBoost/LightGBM depth6 选 `oblivious_hybrid` 候选；`fill<0.5` 且追 p50 时显式测试 `soa` |
+| 情况 | 先查的量 | 选什么 | 依据与代价 |
+|------|----------|--------|------------|
+| 能在目标机跑构建期微基准（默认） | — | `auto` | 旧配置最大遗憾 1.006；深度 6 在旧填充率护栏下遗憾 1.56/2.66，修改护栏后 E7 重跑为 CatBoost 1.000、XGBoost 0.996、LightGBM 1.000 |
+| 对称树、最大 k≤20、填充率接近 1、float32+AVX2 | 填充率、最大 k、对称度 | `oblivious_simd_blend_regroup`；k 混合用 `oblivious_hybrid_blend_regroup` | Zen3 1.122/1.222、Ice Lake 0.986/1.052；只读 138,656 B；`oblivious_hybrid_blend` 慢 1.32x，`soa_dedup_blend` 慢 2.1x |
+| 非对称树、最大深度≤8、填充率<0.5、float32+AVX2 | 填充率、最大深度 | `auto`（改护栏后候选含 `soa`，目标机微基准选最快）；最大深度>8 且填充率<0.5 时须显式传 `method="soa"` | XGBoost Zen3 5.150/5.950、LightGBM 5.110/6.212；旧护栏下未选 `soa` 代价 1.56 与 2.66 倍，改护栏后消除 |
+| 非对称树、填充率≥0.5、最大深度≤12 | 填充率、`d1_share`、对称度 | `auto`（候选含 `soa` 与去重方法） | 表 17 判据与表 24 实测 |
+| 需要 SoA 兼容路径且树高度对称 | `d1_share`、对称度、填充率 | `soa_dedup_blend` | CatBoost Zen3 2.384/2.504、AWS 2.150/2.236，仍慢于 `blend_regroup` 约 2.1 倍；XGBoost/LightGBM 上 `soa_dedup*` 慢于 `soa` |
+| 误差要求严于 1e-5 | 误差门限 | 任意方法加 `accum_double=True` | 误差 8.444e-8，延迟增加 5%~10% |
+| 标量目标（无 AVX2） | `target_isa` | `auto`：CatBoost 选 `oblivious_scalar`，XGBoost/LightGBM 选 `oblivious_hybrid` | CatBoost `oblivious_scalar` 3.308/5.890（`branch_free` 8.856/15.030）；XGBoost `oblivious_hybrid` 8.214/19.876（`branch_free` 8.274/20.018）；LightGBM `oblivious_hybrid` 14.186/19.616（`branch_free` 15.710/22.282）；XGBoost/LightGBM 最大 k>20 无 `oblivious_scalar` |
+| 只读体积或 I-cache 受限 | 体积预算 | `branch_free` | CatBoost 36,508 B、XGBoost 21,396 B、LightGBM 35,332 B；延迟非最低（CatBoost 为最快 7.45x，LightGBM 为 `soa` 2.85x）；无 LUT 且任意深度可用 |
+| p99 尾延迟敏感或需跨 CPU 稳定 | 尾延迟要求 | `soa`；CatBoost 选 `oblivious_simd_blend_regroup` | XGBoost p99 Zen3 5.950、AWS 6.904；LightGBM p99 Zen3 6.212、AWS 6.978；CatBoost 最快方法 p99 1.222/1.044 最低 |
+| 仅追 p50 且目标为 Ice Lake（XGBoost） | 目标 CPU | `oblivious_hybrid_blend`（AWS 5.248 略快于 `soa` 6.658） | p99 15.362 高于 `soa` 6.904；Zen3 上 `soa` 5.150 明显更快，跨 CPU 稳定选 `soa` |
 
 #### 目标 ISA 参数化 (`target_isa`) 与 AVX-512 16 通道实现
 
@@ -416,11 +513,33 @@ AWS 全部组合 `n_gt_1e4=0`，`max_abs_err` 与本地一致（1.91e-6~7.80e-5�
 3. 同一 `-march=native` 下 8 通道 blend 已由编译器降为 EVEX `vblendmps`（ymm 宽度），加宽到 512-bit 不缩短层间关键路径；无 PMU（Nitro 不暴露 CPU PMU）故只能确认结果，不能定量拆分微架构原因。
 4. 因此 `target_isa="auto"` 固定选 8 通道（有 AVX2 时），16 通道保留为显式 `target_isa="avx512"` 供实验与特殊场景使用，不由 auto 自动启用。
 
+#### 16 树组 ymm（AVX-512VL）vs ymm8 vs zmm16 同机对照
+
+为区分「16 树组无效」与「512 位操作有额外代价」，在同一 AWS Ice Lake 主机用 256 位 ymm（AVX-512VL）实现 16 树组 `blend_regroup`，与 ymm 8 通道、zmm 16 通道同机对照（每配置 9 次运行 p50/p99，ns/tree；全部 `n_gt_1e4=0`）：
+
+| 模型 | 方法 | ymm8 8 树组 | ymm16 16 树组 | zmm16 16 通道 | 只读字节 (B) | 误差 ymm8/ymm16/zmm16 |
+|------|------|-------------|---------------|---------------|--------------|------------------------|
+| CatBoost | `blend_regroup` | 0.986/1.054 | 0.998/1.066 | 1.140/1.202 | 138,680 附近 | 3.99e-6 / 4.65e-6 / 2.51e-6 |
+| XGBoost | `oblivious_hybrid_blend_regroup` | 5.258/15.384 | 5.258/15.284 | 5.266/15.242 | 38,112 | 5.72e-5 / 5.72e-5 / 5.72e-5 |
+| LightGBM | `oblivious_hybrid_blend_regroup` | 14.320/19.824 | 14.370/20.060 | 14.408/20.154 | 277,888 | 9.90e-6 / 9.90e-6 / 9.90e-6 |
+
+判读：ymm16 未快于 ymm8（CatBoost 0.998 对 0.986，p50 区间 0.996~0.998 对 0.982~0.992），三种宽度基本持平或 zmm16 更慢；16 树组本身不带来收益，瓶颈在每树工作量与索引链而非 lane 宽度。`auto` 在 AVX-512 机器上仍选 8 通道 ymm，不启用 16 树组。本地 `lscpu` 与 AWS `lscpu` 关键字段见“重复区间、兄弟核条件与误差扩展”。
+
 ## 当前 auto 选型逻辑
 
 1. 静态护栏计算 LUT k 直方图、累积字节、`padded_simd_lut_bytes`、SoA 填充率与深度、层去重统计（`d1_share`/`symmetry_score`/`estimated_dedup_bytes`）。
-2. 可行候选：`branch_free` 恒有；LUT 条件满足时加入 `oblivious_simd/scalar`（同 k 或 padded 字节在预算内）或 `oblivious_hybrid`（混合 k 不补齐），AVX2 时加 `oblivious_hybrid_blend`/`oblivious_hybrid_blend_regroup`，同 k 或 padded 预算内再加 `oblivious_simd_blend_regroup`；SIMD 目标且 float32 且 SoA 护栏满足时加 `soa`；去重判据、深度、float32、AVX2、dedup 预算满足时加 `soa_dedup`/`soa_dedup_blend`。
-3. 默认 `measure=True` 时在目标机器上编译并计时每个候选，取最快方法；因此不同 CPU 上最终选型自动适配，不需要手工硬编码机器规则。
+2. SoA 护栏改为：`max_depth≤12`；`max_depth≤8` 时豁免填充率下限，只要求补齐后叶数组 `n_trees×2^max_depth×float_bytes ≤ 内存预算`（默认 256 KiB=262,144 B，与去重预算同口径）；`max_depth>8` 时保留填充率≥0.5 且预估只读字节≤预算（`auto_plan.soa_guardrails_ok`）。
+3. 可行候选：`branch_free` 恒有；LUT 条件满足时加入 `oblivious_simd/scalar`（同 k 或 padded 字节在预算内）或 `oblivious_hybrid`（混合 k 不补齐），AVX2 时加 `oblivious_hybrid_blend`/`oblivious_hybrid_blend_regroup`，同 k 或 padded 预算内再加 `oblivious_simd_blend_regroup`；SIMD 目标且 float32 且 SoA 护栏满足时加 `soa`；去重判据、深度、float32、AVX2、dedup 预算满足时加 `soa_dedup`/`soa_dedup_blend`。
+4. 默认 `measure=True` 时在目标机器上编译并计时每个候选，取最快方法；因此不同 CPU 上最终选型自动适配，不需要手工硬编码机器规则。
+5. E7 深度 6 重跑（Zen3）：CatBoost 可行候选 9 个（`branch_free`、`soa`、`soa_dedup`、`soa_dedup_blend`、`oblivious_simd`、`oblivious_simd_blend_regroup`、`oblivious_hybrid`、`oblivious_hybrid_blend`、`oblivious_hybrid_blend_regroup`），选中 `oblivious_simd_blend_regroup` 1.122/1.242、遗憾 1.000；XGBoost 可行候选 5 个（`branch_free`、`soa`、`oblivious_hybrid`、`oblivious_hybrid_blend`、`oblivious_hybrid_blend_regroup`），选中 `soa` 5.128/6.832、遗憾 0.996；LightGBM 可行候选同 5 个，选中 `soa` 5.108/7.252、遗憾 1.000。判据 XGBoost/LightGBM 遗憾≤1.1 达成；「最大遗憾 1.006」仅适用于旧模型配置。
+6. 单元测试 77 项通过、11 项跳过（`tests/test_auto_selection.py` 含 SoA 护栏 depth≤8 豁免、depth>8 填充率门限与预算门禁用例）。
+
+## 多请求部署口径与森林切分
+
+- 多请求场景优先使用批量接口：生成器输出 `predict_batch`（`core/generator.py::_generate_batch_predict`，OpenMP `#pragma omp parallel for schedule(static)`，编译需 `-fopenmp`）；E4 已证深度 6/10 批量不小于 16 时跨样本 8 通道吞吐快 4.6~5.7 倍。单请求 `predict` 不内建多线程。
+- 批量不可用时的可行路径：把森林切成两个独立函数，由两个线程各自处理不同请求并写独立部分和，末尾无锁合并，避免单请求内切分森林的同步开销（S7 已证单请求内多线程绑核组 p99 全部恶化）。当前未作为公开 API 实现；现有生成器可对树子集分别生成 header，得到两个独立函数。
+- 部分和合并是否引入额外误差：CatBoost 500 树分为 prefix/suffix 或 even/odd 各 250 棵树后合并，在 569 测试样本上最大绝对误差 3.180e-6 / 3.599e-6（单 header 4.428e-6）；10,000 压力样本 2.230e-6 / 2.179e-6（单 header 3.189e-6），p99.9 1.909e-6 / 1.452e-6（单 header 2.544e-6），全部 `n_gt_1e4=0`。差异仅来自 float32 求和顺序，不改变误差量级。
+- 多 header 同进程加载必须使用唯一 namespace 与符号名，避免 `bench::predict` 一类符号互相劫持。
 
 ## 局限性与已知边界
 
@@ -428,51 +547,38 @@ AWS 全部组合 `n_gt_1e4=0`，`max_abs_err` 与本地一致（1.91e-6~7.80e-5�
 2. **权限与硬件性能计数器限制**：本机 Zen3 `perf_event_paranoid=4` 且 `scaling_governor`、`smt/control` 不可写；AWS 目标机 root 可将 `perf_event_paranoid` 设为 `-1` 并实际开关 SMT（SMT 开/关 p50/p99 无显著差异，见阶段 6），但 Nitro 实例不暴露 CPU PMU 设备，`perf stat` 硬件事件仍报 `No supported events`，因此仍不能声称 L1/L2 miss/分支计数器结论。本地 performance 调频 (c) 与本地关闭 SMT (b) 仍缺权限，目标机无 cpufreq 目录。
 3. **AVX-512**：本机 Zen3 无 AVX-512；AWS Xeon Platinum 8375C（Ice Lake）已完成 16 通道生成器的数值与性能验证（误差门限内、`n_gt_1e4=0`）。深度 6 模型上 16 通道不优于 8 通道：CatBoost 慢 1.01x~1.15x，XGBoost 与 LightGBM 在 0.99x~1.01x 内；`auto` 因此选 8 通道，16 通道仅显式 `target_isa="avx512"` 启用。
 4. **方法适用边界**：
-   - `soa` / `soa_dedup` / `soa_dedup_blend` 仅 float32 + SIMD 目标（AVX2 或显式 AVX-512），且 `depth<=12`；旧配置 LightGBM 未设 `max_depth` 时实际 depth 15 不满足，但设 `max_depth=6` 后 depth 满足、SoA 可显式运行并为深度 6 三模型中该模型最快（fill=0.279 仍低于 auto 的 fill>=0.5 候选护栏，故 auto 不选它）。
+   - `soa` / `soa_dedup` / `soa_dedup_blend` 仅 float32 + SIMD 目标（AVX2 或显式 AVX-512），且 `depth<=12`；旧配置 LightGBM 未设 `max_depth` 时实际 depth 15 不满足，但设 `max_depth=6` 后 depth 满足、SoA 可运行并为深度 6 三模型中该模型最快（填充率 0.279，按 `max_depth≤8` 豁免填充率下限、补齐后叶数组 128,000 B ≤ 预算，现已进入 auto 候选并在 E7 中被选中）。
    - LightGBM compact 去重路径是标量 per-tree，无 SIMD feature supply，故 `soa_dedup_blend` 不可用。
    - `oblivious_simd` 会把混合 k 森林补齐到 `2^max_k`，只能用同 k 或 padded 预算内；混合 k 森林应使用 `oblivious_hybrid`/`oblivious_hybrid_blend`/`oblivious_hybrid_blend_regroup`。
    - `*_blend_regroup` 只在 SIMD 目标（AVX2 8 通道 / AVX-512 16 通道）+ float32 的 blend 特征供给路径重排树组，减少 blend 指令数，不减少 LUT 内存；标量、gather 与无 SIMD 环境无收益。
    - `soa_dedup` 的叶表按最大深度补齐，深度大或树多时内存上升；已用 `estimated_dedup_bytes` 做预算门禁，但估算与实际编译产物可能有<5% 偏差，最终以 `.rodata` 实测为准。
-5. **性能与精度 tradeoff**：float32 误差典型 1e-06~1.1e-05；需要严格双精度时用 `accum_double`（p50 约慢 5%~10%，误差可到 8.4e-08）。partial4、uint16/int16 量化、深度/尾部树截断等近似或折中方案均已实测证伪或淘汰，不作为默认路径。
+5. **性能与精度 tradeoff**：float32 误差典型 1e-06~1.1e-05（569 样本总体 max 8.73e-5、99.9 分位 8.33e-5；10,000 压力样本 max 8.50e-5、99.9 分位 7.61e-5，全部 `n_gt_1e4=0`）；需要严格双精度时用 `accum_double`（p50 约慢 5%~10%，误差可到 8.4e-08）。`partial4` 空闲重测后 p99 3.368 低于 float32 4.710 的 1.5 倍、误差 1.943e-6 介于两者之间，重评为可选中间项（默认仍 float32）；uint16/int16 量化、深度/尾部树截断、Q24/Q16 定点比较等仍淘汰，不作为默认路径。
 6. **旧文档数值**：`ADVANCED_METHODS.md`、`METHOD_BEST_SCENARIOS.md`、`treemodel2cpp_benchmark_summary.md` 中的旧延迟来自早期硬件/模型/编译口径，不能与新表混排。
-7. **多线程与批量**：单样本绑核场景下多线程普遍恶化 p99，不设默认、不新增多线程 API；跨样本 8 通道批量仅在批量 ≥16 时有约 4.6~5.7 倍吞吐收益，属于批量调用口径，不纳入单样本 `predict` 默认路径。
+7. **多线程与批量**：单样本绑核场景下多线程普遍恶化 p99，不设默认、不新增单请求内多线程 API；跨样本 8 通道批量仅在批量 ≥16 时有约 4.6~5.7 倍吞吐收益，属于批量调用口径，不纳入单样本 `predict` 默认路径。多请求优先用 `predict_batch`；批量不可用时可用现有生成器把森林切成两个独立函数，由两个线程处理不同请求并写独立部分和再合并，详见“多请求部署口径与森林切分”。
 8. **AVX-512 编译目标风险**：AVX2 8 通道生成器在 Ice Lake 上用 `-march=icelake-server` 编译不保证更快（`oblivious_simd` 实测慢约 11.0%，blend_regroup 更快），16 通道生成器在深度 6 模型上也不快于 8 通道；发布前必须在目标机 benchmark，不能只凭 `-march=native` 或 AVX-512 可用性假定最快。
 
-## 批注有效性梳理与 CPU/环境依赖边界
+## 评审记录、已排除方案与 CPU/环境依赖边界
 
-本页对应的 Notion 主页面共收到 17 条页面级批注，每条批注均在对应讨论线程完成回复与回读。判定分三档：有效指建议已采纳且实测支持；部分有效指方向成立但具体方案或预期被修正；无效指子命题经实测或结构分析否定。最终 12 条有效、5 条部分有效、无整体无效项；判定依据为统一口径实测、真实模型复核与阶段 6 AWS Ice Lake 目标机验证。
+评审流程记录（此前 17 条批注的主题、判定档位与回复明细，对应 Notion 页面表 27）已移出正文，仅保留在项目记录与对应 discussion 线程中；本轮 19 条评论的实测与决策记录在 `memory/experiments.md`。对选型有直接约束的是下方“已排除方案”清单。
 
-| 编号 | 批注主题 | 判定 | 依据与当前结论 | 环境依赖 |
-|------|----------|------|----------------|----------|
-| 1 | 补充检查 oblivious_simd | 有效 | 统一口径 3.15 ns/tree 低于 soa 5.03，已进入构建期候选；外部口径 2.15 与 4.26 不可直接比较 | 延迟绝对值依赖 CPU 与编译 |
-| 2 | E4 批量口径 | 有效 | 8 通道批量不小于 16 时快 4.6~5.7 倍；16 通道生成器已实现，深度 6 模型上不优于 8 通道（0.99x~1.15x） | 批量幅度仅本机实测；16 通道实测仅 AWS Ice Lake |
-| 3 | E0 瓶颈分类 | 有效 | 特征值换常数 0.70 对 3.15，支持依赖链受限；硬件计数器不可用 | 计数器证据依赖 PMU |
-| 4 | E8 查找表压缩与部分对称化 | 部分有效 | 非对称树 2^k 个键无法用完美哈希降到 O(L)；值去重省内存但未入默认 | 命中计数不可得，以工作集与计时替代 |
-| 5 | E7 构建期实测替代静态 auto | 有效 | 静态规则最坏遗憾 3.253，49/96 超 1.5；接入后真实模型最大 1.006 | 选型按目标机实测，随 CPU 变化 |
-| 6 | 真实模型复核与 E9 近似路线 | 有效 | 真实模型填充率已报；E9 全部未过精度门限并淘汰 | 精度门限结论跨机一致 |
-| 7 | 数据量比例、遍历顺序、累加与诊断 | 部分有效 | 字节比例近似成立；double 误差 8.44e-8 未达 1e-9；遍历与统计已补 | 延迟比例与遍历收益依赖 CPU |
-| 8 | S2 gather 对标量 load | 部分有效 | LightGBM 标量 p50/p99 更低；CatBoost gather p50 更低，未替换默认 | 方法排序依赖模型与 CPU |
-| 9 | S4 有效 k 与 S5 量化 | 有效 | S4 可降位占比 0.40% 与 0.65%，无冗余位；S5 误差 2.50e-4 超门限淘汰 | 结论由模型结构决定，跨机一致 |
-| 10 | S6 double 累加 | 部分有效 | 误差降至 8.44e-8，剩余来自叶值 float32；延迟未改善，设为可选 | 延迟变化依赖编译器与 CPU |
-| 11 | S9 soa 按层去重 | 有效 | CatBoost 六层全广播，p50 5.03 降至 2.52；LightGBM 与 XGBoost 未获益 | 收益依赖模型结构与 CPU 缓存 |
-| 12 | S7 多线程 | 有效 | 绑核组 p99 全部恶化；仅不绑核两档达 1.5 倍，不设默认 | p99 依赖调度、cgroup 与 SMT |
-| 13 | 摘要改为三段 | 有效 | 已改为三段并前置真实模型结论，测试项数移至正确性节 | 无 |
-| 14 | 加速原理首段改写与去重 | 有效 | 首段改为数据搬运量与依赖链；定义节压缩为方法一句话 | 无 |
-| 15 | 删除不可比辩解句 | 有效 | 已删除，保留统一口径说明 | 无 |
-| 16 | 压缩编译选项段 | 部分有效 | 压缩已采纳；soa 实际先试 -Ofast 再试 -O3，按实现修正 | 编译选项收益依赖 CPU 与编译器 |
-| 17 | 标题改为研究主题式 | 有效 | 已改为含延迟、数据体积与精度的研究主题式标题 | 无 |
+### 已排除方案
 
-被实测或结构分析否定的具体子命题有七项，见下表；批注判定中 12 条有效、5 条部分有效，无整体无效项。
-
-| 编号 | 被否定子命题 | 实测或结构依据 | 影响 |
-|------|----------------|------------------|------|
-| 1 | 非对称树完美哈希压缩（E8） | 非对称树全路径展开保留 2^k 个键；完美哈希压缩键值映射，不能把键数降到 O(L) | 仅值去重与两级块可减内存，未入默认 |
-| 2 | CatBoost 标量 load 更快（S2） | CatBoost gather p50 3.17 低于标量 3.81；LightGBM 三档标量 p50/p99 更低 | 方法排序依赖模型；现有 oblivious_simd 仅保留 gather，不替换默认 |
-| 3 | double 累加误差达 1e-9（S6） | 四种方法 double 累加误差均为 8.44e-8，剩余来自叶值 float32 存储 | 未达 1e-9；默认保持 float32，仅提供可选参数 |
-| 4 | 量化与截断近似（S5、E9） | S5 uint16 最大绝对误差 2.50e-4；E9 int16 叶值、深度截断与尾部树截断全部未过门限，最大绝对误差 2.34e-4~2.55 | 门限为相关系数不低于 0.9999 且最大绝对误差不高于 1e-6，全部淘汰 |
-| 5 | 绑核多线程改善 p99（S7） | 绑核组 p99 全部恶化；不绑核仅 1000 棵树 2 线程与 5000 棵树 4 线程 p99 改善 1.55 倍与 1.83 倍 | 不设默认、不新增接口 |
-| 6 | 按字节线性外推延迟 | soa 与 oblivious_simd 的 ns/字节为 1.76e-5 与 2.07e-5；S9 去重接近按比例预测的 2.7，但 LightGBM dedup_compact 只读约 2.49 MB、p50 18.62 未随字节下降 | 延迟还受依赖链与数据布局影响，不能仅按字节外推 |
-| 7 | 外部口径数值直接比较 | 旧文档 2.15 与本页 4.26 的模型、机器、编译与计时口径未对齐；本页统一口径 oblivious_simd 3.15 对 soa 5.03 | 不同口径只并列陈述，不作优劣排名 |
+| 方案 | 排除依据 |
+|------|----------|
+| 非对称树完美哈希压缩（E8） | 非对称树全路径展开保留 2^k 个键，完美哈希不能把键数降到 O(L)；仅值去重与两级块可减内存，未入默认 |
+| CatBoost 标量 load 替代 gather（S2） | CatBoost gather p50 3.17 低于标量 3.81；LightGBM 三档标量 p50/p99 更低；方法排序依赖模型，现有 oblivious_simd 保留 gather |
+| double 累加误差达 1e-9（S6） | 四种方法 double 累加误差均为 8.44e-8，剩余来自叶值 float32 存储；未达 1e-9，仅提供 accum_double 可选参数 |
+| 量化与截断近似（S5、E9、Q24/Q16） | S5 uint16 最大绝对误差 2.50e-4；E9 int16/深度截断/尾部树截断最大绝对误差 2.34e-4~2.55；Q24 翻转 1/1,707,000 且 int32 溢出 63,277 个，Q16 翻转 202/1,707,000；均不满足门限或翻转非 0 |
+| 绑核多线程改善 p99（S7） | 绑核组 p99 全部恶化；不绑核仅 1000 树 2 线程与 5000 树 4 线程 p99 改善 1.55 倍与 1.83 倍；不设默认、不新增单请求多线程接口 |
+| 按字节线性外推延迟 | soa 与 oblivious_simd 的 ns/字节为 1.76e-5 与 2.07e-5；LightGBM dedup_compact 只读约 2.49 MB、p50 18.62 未随字节下降；延迟还受依赖链与数据布局影响 |
+| 外部口径数值直接比较 | 旧文档 2.15 与本页 4.26 的模型、机器、编译与计时口径未对齐；不同口径只并列陈述，不作优劣排名 |
+| 16/32 树组（d 解耦） | 16 树组 mean d=3.946（>3.3 阈值）、per-tree blend 1.096，32 树组 mean d=6.467；判据未达且无收益，不实现 |
+| 相同结构树对合并与死层折叠 | 树对重复 4.62%（<10%）、死层 0%（值域有界前提），均未达 10% 判据，不实现 |
+| LUT gather 三变体 | 三变体 p50 1.162~1.222 均高于现状 1.122，保留 `vgatherdps` 现状（blend_regroup 内层 `vgather=0`，末步表查找）；误差口径不优于现状 |
+| 两层合并索引与组间交错 | two_layer p50 1.082 但 p99 2.244 退化；interleave2 1.122 无收益；方案一向量域索引累加已由现状实现，均不接入 |
+| 叶值压缩 + popcount rank | 只读 285,760 B 已在 L2 内，映射仍 O(2^d)，popcount 可能抵消收益；只在只读数据段有硬预算时实现 |
+| 16 树组 ymm（AVX-512VL） | CatBoost ymm16 0.998 未快于 ymm8 0.986，zmm16 1.140 更慢；XGBoost/LightGBM 持平；auto 仍选 8 通道 |
+| partial4 原淘汰依据 | 原 p99 21.360 来自兄弟核繁忙口径；空闲重测 p99 3.368 ≤ float32 4.710×1.5，重评为可选中间项（默认仍 float32） |
 
 ### CPU 或环境依赖边界
 
@@ -485,7 +591,7 @@ AWS 全部组合 `n_gt_1e4=0`，`max_abs_err` 与本地一致（1.91e-6~7.80e-5�
 | 硬件性能计数器 | CPU PMU 与 perf_event_paranoid | 本机参数为 4；AWS root 设为 -1 后仍报 No supported events | 无 IPC、缓存与分支缺失结论，仅用纯计时与工作集解释 |
 | 指令集与生成器实现 | AVX2 与 AVX-512 可用性 | Zen3 无 AVX-512；AWS Ice Lake 16 通道生成器误差超限样本 0，深度 6 模型 p50 相对 8 通道为 0.99x~1.15x（不更快）；自动选型默认 8 通道 | SIMD 方法需 AVX2；16 通道显式 opt-in，不由 auto 启用 |
 | 多线程尾延迟 | 绑核、调度、cgroup 与 SMT | S7 绑核组 p99 全部恶化；不绑核仅两档达 1.5 倍；逐样本最大差为 0 | 不设默认、不新增接口；p99 数值仅本机口径 |
-| 自动选型结果 | 目标机构建期微基准 | 真实模型最大遗憾 1.006；XGBoost 由静态 oblivious_simd 改为 branch_free | 选中方法随目标机变化，不写死全局默认 |
+| 自动选型结果 | 目标机构建期微基准 | 旧配置真实模型最大遗憾 1.006；深度 6 改护栏后 E7 重跑三模型遗憾 1.000/0.996/1.000；XGBoost 旧配置由静态 oblivious_simd 改为 branch_free | 选中方法随目标机变化，不写死全局默认 |
 | 批量吞吐幅度 | 跨样本实现与 CPU | depth 6/10 批量不小于 16 时快 4.6~5.7 倍；仅本机 1000 树合成模型 | 批量幅度不作跨机保证，单样本口径不变 |
 
 依赖硬件或权限的项目保持阻塞：perf 硬件计数器需物理机（bare-metal）或 PMU 实例（Nitro 无 CPU PMU），16 通道更慢的微架构定量拆分因此无法验证；performance 调频需 cpufreq 写权限，本机关闭 SMT 需 root 权限。
@@ -494,13 +600,13 @@ AWS 全部组合 `n_gt_1e4=0`，`max_abs_err` 与本地一致（1.91e-6~7.80e-5�
 
 | 类别 | 可靠结论 | 跨环境验证证据 |
 |------|----------|----------------|
-| 预测正确性 | 全部转换产物输出正确 | 本地 Zen3、AWS 交叉 ICE/AVX2、AWS 原生 GCC 15 与 SMT 开关下 n_gt_1e4=0、corr=1；float32 误差 9.54e-7~1.14e-5，double 8.44e-8；等价求和变体逐样本最大差 0 |
+| 预测正确性 | 全部转换产物输出正确 | 本地 Zen3、AWS 交叉 ICE/AVX2、AWS 原生 GCC 15 与 SMT 开关下 n_gt_1e4=0、corr=1；569 测试样本 float32 max 8.73e-5、99.9 分位 8.33e-5，10,000 压力样本 max 8.50e-5、99.9 分位 7.61e-5；double 8.44e-8；等价求和变体逐样本最大差 0 |
 | 数据表规模与结构规律 | 只读字节由模型结构与生成器决定；LUT 每项 4 字节、共 2^k 项；k 与填充率由模型统计 | CatBoost soa 285,760 B、branch_free 36,508 B；原生与交叉产物差不超过 136 B（小于 0.11%）；旧配置填充率 CatBoost 100%、XGBoost 9.26%、LightGBM 约 0.03%，深度 6 重测 XGBoost 36.4%、LightGBM 27.9% |
 | 算法结构与理论边界 | 非对称树全路径展开保留 2^k 个键；有效 k 无冗余位；近似路线未过门限 | E8 键数分析；S4 可降位占比 0.40% 与 0.65%；E9 各变体全部淘汰 |
 | 同机相对排序 | 同机、同编译目标、同计时口径内 3 次重复中位数可复现 | 本机与 AWS 各自对比均按此口径；跨机排序不保证一致 |
 | 依赖链机制方向 | 特征供给与依赖链是主要矛盾，预广播 blend 在两个 CPU 上均快于 gather | 本机 gather 3.17 对 blend 1.62；AWS 2.14 对 1.81；特征值换常数 0.70 对 3.15 |
 | 近似方案淘汰 | int16/uint16 量化、深度截断、尾部树截断未同时满足相关系数与最大绝对误差门限 | S5 最大误差 2.50e-4；E9 各变体全部失败，不纳入生成器 |
-| 精度误差量级 | float32 累加误差约 1e-5，double 累加约 8.44e-8，剩余来自叶值 float32 存储 | 本地与 AWS 一致，超 1e-4 样本数均为 0 |
+| 精度误差量级 | float32 累加误差约 1e-5（569/10,000 样本最坏 8.73e-5/8.50e-5），double 累加约 8.44e-8，剩余来自叶值 float32 存储 | 本地与 AWS 一致，超 1e-4 样本数均为 0；全部样本超 1e-4 计数 0 |
 
 上述可靠结论由模型结构、算法与确定性求和决定，在已验证的 x86-64 CPU 与编译目标上保持一致。环境依赖表中的延迟、排序与选型结论受 CPU、编译器与调度环境影响，只在对应环境内成立。以下边界不属于 CPU 依赖，但同样限制外推：合成满二叉树填充率 100%，旧配置 LightGBM 填充率约 0.03%、深度 6/num_leaves=64 重测填充率 27.9%，合成加速比只作方法说明；不同口径数值不纳入本文表格对比。
 
@@ -516,7 +622,7 @@ python3 tools/benchmark_variants.py --flags "-std=c++17 -O3 -march=haswell -mavx
     --output .var/bench/results-$(hostname)-avx2.json
 ```
 
-脚本使用与本文相同的模型种子、编译 flags、预热/重复/计时口径，输出每个模型 × 方法的 p50/p99/max、`.rodata`、`max_abs_err`、objdump 指令计数（含 `avx512_zmm_or_mask_count`）与环境信息（CPU、governor、SMT、perf paranoid、g++ 版本、实际编译 flags）。`--flags` 可覆盖共享库编译参数以对比不同指令集目标；脚本默认所有产物落在 `.var/bench/`，不写系统临时目录。
+脚本使用与本文相同的模型种子、编译 flags、预热/重复/计时口径，输出每个模型 × 方法的 p50/p99/max、`.rodata`、`max_abs_err`、objdump 指令计数（含 `avx512_zmm_or_mask_count`）与环境信息（CPU、lscpu 关键字段、governor、SMT、perf paranoid、g++ 版本、实际编译 flags、兄弟核忙占比）。`--flags` 可覆盖共享库编译参数以对比不同指令集目标；脚本默认所有产物落在 `.var/bench/`，不写系统临时目录。误差扩展统计与区间数据来自 `.var/round5/sibling_lscpu_error.json`，部署口径与森林切分误差来自 `.var/round5/forest_split.json`，其余 round5 数据见 `.var/round5/*.json`。
 
 3. 对比必须保证：同一模型种子与划分、同一编译 flags、同一绑核/预热/重复设置；只比较同表同行的机器结果，不跨口径比较。
 4. 合并建议：对每台机器分别记录结果，按 CPU 型号分组取方法间排序；若新机器上某候选在 CatBoost/XGBoost/LightGBM 三类模型都稳定优于当前候选，并给出 ≥3 次重复的统计结果，再调整 `auto_plan.py` 判据或候选集合，并在本文档表格新增一行（附机器环境）。不要在未复测前把单机结论写成全局默认。
@@ -528,5 +634,5 @@ python3 tools/benchmark_variants.py --flags "-std=c++17 -O3 -march=haswell -mavx
 | 项目 | 阻塞原因 | 解锁判据 | 解锁后动作 |
 |------|----------|----------|------------|
 | perf 硬件计数器 | 本机 `perf_event_paranoid=4`；AWS root 已设 `-1` 但 Nitro 无 CPU PMU 设备，`perf stat -e cycles,instructions,cache-misses` 报 `No supported events` | 使用 bare-metal 或暴露硬件 PMU 的实例/权限 | 采集 cache miss/branch 计数并与工作集推断交叉验证 |
-| 阶段 4 (c) performance 调频 | `scaling_governor` 不可写（schedutil） | root/运维写入或授权 | 重跑 E5 四环境确认 governor 影响 |
 | 阶段 4 (b) 本机关闭 SMT | 本机 `smt/control` 不可写（AWS root 已解锁并完成 SMT 开/关对照，无显著 p50/p99 差异） | 本机由运维/root 关闭 SMT | 如需本机口径对齐，在本机重测 busy fraction |
+| 阶段 4 (c) performance 调频 | 仍无 cpufreq 写权限；本机 E5 空闲重测与 round5 空闲重测均已完成，仅调频对照未做 | root/运维写入或授权 | 重跑 E5 四环境确认 governor 影响 |

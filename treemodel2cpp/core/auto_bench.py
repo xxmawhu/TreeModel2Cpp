@@ -46,8 +46,8 @@ from loguru import logger
 
 from .auto_plan import (
     DEFAULT_SOA_MAX_DEPTH,
-    DEFAULT_SOA_MIN_FILL_RATE,
     AutoPlan,
+    soa_guardrails_ok,
 )
 from .tree import TreeData
 from ..generators.cpp_generator import CPPGenerator
@@ -76,12 +76,7 @@ def feasible_candidates(plan: AutoPlan) -> list[str]:
         Ordered candidate list; ``branch_free`` is always included.
     """
     candidates = ["branch_free"]
-    soa_ok = (
-        plan.max_depth <= DEFAULT_SOA_MAX_DEPTH
-        and plan.fill_rate >= DEFAULT_SOA_MIN_FILL_RATE
-        and plan.estimated_soa_bytes <= plan.memory_budget_bytes
-    )
-    if soa_ok:
+    if plan.simd_enabled and soa_guardrails_ok(plan):
         candidates.append("soa")
     # E3: layer-dedup SoA candidates require the dedup eligibility gate,
     # SoA depth guardrail, AVX2 and float32 (generator constraints).
