@@ -324,6 +324,7 @@ def get_compile_hints(method: str, *, simd_isa: str = "avx2") -> list[str]:
         "oblivious_hybrid_blend",
         "oblivious_simd_blend_regroup",
         "oblivious_hybrid_blend_regroup",
+        "cross_sample_simd",
     ):
         if simd_isa == "avx512":
             return ["-O3", "-march=native", "-mavx512f", "-mavx512vl"]

@@ -35,6 +35,13 @@ repos:
         language: system
         types: [shell]
         stages: [pre-commit]
+      - id: release-consistency
+        name: release consistency (docs metadata sync)
+        entry: /opt/miniconda3/bin/python3 scripts/check_release_consistency.py
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-commit]
       # commit 阶段业务门禁：lint（ruff/mypy/shellcheck/shfmt）+ 单元测试两阶段。
       # 首行调用 setup-pre-commit.sh 保持 hook 注册状态与本脚本同源。
       - id: commit-gate

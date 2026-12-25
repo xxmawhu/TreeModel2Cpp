@@ -133,7 +133,7 @@ max 位置分布分散（单个样本成为每轮最大值的占比 0.48%~1.62%�
   - depth=6 单样本 p50/p99：soa 5400/12763、跨样本 AVX2 8 通道（xs）5520/11832 ns/sample；批量 1/16/100/500 的 ns/sample：soa 5216.5/5358.7/5149.3/5216.3，xs 4436.1/966.1/1127.7/993.2。
   - depth=10 单样本 p50/p99：soa 13054/30667、xs 7794/17423；批量 soa 14538.4/13027.7/13282.9/13320.3，xs 8788.8/2304.5/2664.6/2443.7；max_abs_diff=0；rodata d6 571,172/304,032 B、d10 9,211,172/4,176,032 B。
   - 批量 ≥16 时 xs 吞吐快约 4.6~5.7 倍（depth 6 4.6~5.4、depth 10 5.0~5.7）；单样本延迟与 SoA 接近或更低。
-  - **E4 16 通道 AVX-512 补测（AWS Ice Lake，1000 树、100 特征、500 样本合成模型）**：同一 Xeon Platinum 8375C（2 vCPU 同一物理核）上用 `g++ -O3 -march=native` 原生编译，`taskset -c 0`，depth 6/10 各 3 次独立重复中位数；objdump 确认 xs8 仅 `%ymm`（d6 38 条、d10 65 条）、xs16 仅 `%zmm`（d6 38 条、d10 62 条），两方法相对 soa 最大绝对差均为 0。depth 6 单样本 p50（ns/sample）：soa 7,436 / xs8 4,817 / xs16 4,772；批量 1/16/100/500（ns/sample）：soa 7,576/7,536/7,517/7,529，xs8 4,563/785/902/779，xs16 4,527/842/980/863；xs16/xs8 延迟比 0.99/1.07/1.09/1.11（批量 ≥16 时 xs16 慢 7%~11%，depth 6 下 16 样本通道未更快）。depth 10 单样本 p50：soa 29,896 / xs8 19,256 / xs16 18,989；批量：soa 24,236/23,438/23,544/23,290，xs8 14,515/2,925/3,209/2,527，xs16 14,220/1,898/2,264/1,774；xs16/xs8 延迟比 0.98/0.65/0.71/0.70（depth 10 且批量 ≥16 时 16 样本通道比 8 样本通道快 1.42~1.54 倍）。因此 16 通道跨样本路径只在较深模型批量场景有收益，depth 6 不启用；该跨样本 16 通道生成器为实验实现，未纳入生产 `predict_batch` 与 `auto`。
+  - **E4 16 通道 AVX-512 补测（AWS Ice Lake，1000 树、100 特征、500 样本合成模型）**：同一 Xeon Platinum 8375C（2 vCPU 同一物理核）上用 `g++ -O3 -march=native` 原生编译，`taskset -c 0`，depth 6/10 各 3 次独立重复中位数；objdump 确认 xs8 仅 `%ymm`（d6 38 条、d10 65 条）、xs16 仅 `%zmm`（d6 38 条、d10 62 条），两方法相对 soa 最大绝对差均为 0。depth 6 单样本 p50（ns/sample）：soa 7,436 / xs8 4,817 / xs16 4,772；批量 1/16/100/500（ns/sample）：soa 7,576/7,536/7,517/7,529，xs8 4,563/785/902/779，xs16 4,527/842/980/863；xs16/xs8 延迟比 0.99/1.07/1.09/1.11（批量 ≥16 时 xs16 慢 7%~11%，depth 6 下 16 样本通道未更快）。depth 10 单样本 p50：soa 29,896 / xs8 19,256 / xs16 18,989；批量：soa 24,236/23,438/23,544/23,290，xs8 14,515/2,925/3,209/2,527，xs16 14,220/1,898/2,264/1,774；xs16/xs8 延迟比 0.98/0.65/0.71/0.70（depth 10 且批量 ≥16 时 16 样本通道比 8 样本通道快 1.42~1.54 倍）。因此 16 通道跨样本路径只在较深模型批量场景有收益，depth 6 不启用；跨样本 8/16 通道已产品化为显式 `method="cross_sample_simd"`（`predict_batch_cols` 列主序批量接口，AVX2 8 通道，显式 `target_isa="avx512"` 16 通道），不进入单样本口径的 `auto`。
 - **E7 构建期微基准替代静态 auto**：96 配置网格静态 auto regret（选中耗时/最优耗时）min 1.0 / p50 1.645 / p95 2.758 / max 3.253，49/96 超 1.5；最坏 T=100 D=4 nl=31 F=200（auto=soa 2621.6 vs branch_free 805.9）。接入 `auto_bench.py` 后真实模型：LightGBM_31/63/127=oblivious_hybrid，regret 1.0/1.0/1.006；CatBoost=oblivious_simd，1.0；XGBoost 由静态 oblivious_simd 7.976 改 branch_free（regret 9.043→1.0）。合成 16 配置子集在构建期微基准代理引擎 max regret 2.818，因 auto_bench 测生产生成器而网格用简化代理引擎，口径不同，不作为生产失败。新增 `oblivious_hybrid` 候选与测试。
 - **E8 LUT 压缩与部分对称化**：
   - CatBoost（k_hist `{6:500}`、entries 32,000、不同叶值 8,926）：dense p50/p99 4.028/11.380、err 2.786e-6、rodata 150,016 B；packed 4.568/11.702、90,592 B；twolevel 3.828/8.878、149,824 B；partial_j2/3/4 12.884/10.400/7.292、err 9.949e-6、rodata 267,584/271,552/275,552 B。
@@ -534,7 +534,7 @@ AWS 全部组合 `n_gt_1e4=0`，`max_abs_err` 与本地一致（1.91e-6~7.80e-5�
 3. 可行候选：`branch_free` 恒有；LUT 条件满足时加入 `oblivious_simd/scalar`（同 k 或 padded 字节在预算内）或 `oblivious_hybrid`（混合 k 不补齐），AVX2 时加 `oblivious_hybrid_blend`/`oblivious_hybrid_blend_regroup`，同 k 或 padded 预算内再加 `oblivious_simd_blend_regroup`；SIMD 目标且 float32 且 SoA 护栏满足时加 `soa`；去重判据、深度、float32、AVX2、dedup 预算满足时加 `soa_dedup`/`soa_dedup_blend`。
 4. 默认 `measure=True` 时在目标机器上编译并计时每个候选，取最快方法；因此不同 CPU 上最终选型自动适配，不需要手工硬编码机器规则。
 5. E7 深度 6 重跑（Zen3）：CatBoost 可行候选 9 个（`branch_free`、`soa`、`soa_dedup`、`soa_dedup_blend`、`oblivious_simd`、`oblivious_simd_blend_regroup`、`oblivious_hybrid`、`oblivious_hybrid_blend`、`oblivious_hybrid_blend_regroup`），选中 `oblivious_simd_blend_regroup` 1.122/1.242、遗憾 1.000；XGBoost 可行候选 5 个（`branch_free`、`soa`、`oblivious_hybrid`、`oblivious_hybrid_blend`、`oblivious_hybrid_blend_regroup`），选中 `soa` 5.128/6.832、遗憾 0.996；LightGBM 可行候选同 5 个，选中 `soa` 5.108/7.252、遗憾 1.000。判据 XGBoost/LightGBM 遗憾≤1.1 达成；「最大遗憾 1.006」仅适用于旧模型配置。
-6. 单元测试 77 项通过、11 项跳过（`tests/test_auto_selection.py` 含 SoA 护栏 depth≤8 豁免、depth>8 填充率门限与预算门禁用例）。
+6. 单元测试覆盖与通过状态以 `pytest tests/` 与 CI 实测为准（不同模型库版本的可运行用例数不同，本文不写死数量；`tests/test_auto_selection.py` 含 SoA 护栏 depth≤8 豁免、depth>8 填充率门限与预算门禁用例，`tests/test_cross_sample_simd.py` 覆盖跨样本 8/16 通道）。
 
 ## 多请求部署口径与森林切分
 
@@ -547,7 +547,7 @@ AWS 全部组合 `n_gt_1e4=0`，`max_abs_err` 与本地一致（1.91e-6~7.80e-5�
 
 1. **硬件与并发干扰**：上述绝对延迟只在所列 CPU/绑核/兄弟核负载下成立。SMT 兄弟核繁忙会让 max 尾延迟放大一个数量级；性能对比必须固定 CPU、记录 governor 与兄弟核 busy fraction。
 2. **权限与硬件性能计数器限制**：本机 Zen3 `perf_event_paranoid=4` 且 `scaling_governor`、`smt/control` 不可写；AWS 目标机 root 可将 `perf_event_paranoid` 设为 `-1` 并实际开关 SMT（SMT 开/关 p50/p99 无显著差异，见阶段 6），但 Nitro 实例不暴露 CPU PMU 设备，`perf stat` 硬件事件仍报 `No supported events`，因此仍不能声称 L1/L2 miss/分支计数器结论。本地 performance 调频 (c) 与本地关闭 SMT (b) 仍缺权限，目标机无 cpufreq 目录。
-3. **AVX-512**：本机 Zen3 无 AVX-512；AWS Xeon Platinum 8375C（Ice Lake）已完成 16 通道单样本树组生成器的数值与性能验证（误差门限内、`n_gt_1e4=0`）。深度 6 模型上 16 通道不优于 8 通道：CatBoost 慢 1.01x~1.15x，XGBoost 与 LightGBM 在 0.99x~1.01x 内；`auto` 因此选 8 通道，16 通道仅显式 `target_isa="avx512"` 启用。跨样本 16 样本通道实验在 depth 6 批量≥16 时比 8 样本通道慢 7%~11%（批量 1 差异 <1%），在 depth 10 批量≥16 时快 1.42~1.54x；未纳入生产接口。
+3. **AVX-512**：本机 Zen3 无 AVX-512；AWS Xeon Platinum 8375C（Ice Lake）已完成 16 通道单样本树组生成器的数值与性能验证（误差门限内、`n_gt_1e4=0`）。深度 6 模型上 16 通道不优于 8 通道：CatBoost 慢 1.01x~1.15x，XGBoost 与 LightGBM 在 0.99x~1.01x 内；`auto` 因此选 8 通道，16 通道仅显式 `target_isa="avx512"` 启用。跨样本 8/16 样本通道已产品化为显式 `method="cross_sample_simd"`（`predict_batch_cols` 列主序批量接口）：AWS Ice Lake 实测 depth 6 批量≥16 时 16 通道比 8 通道慢 7%~11%（批量 1 差异 <1%），depth 10 批量≥16 时快 1.42~1.54x；不进入 `auto`，16 通道需显式 `target_isa="avx512"`。
 4. **方法适用边界**：
    - `soa` / `soa_dedup` / `soa_dedup_blend` 仅 float32 + SIMD 目标（AVX2 或显式 AVX-512），且 `depth<=12`；旧配置 LightGBM 未设 `max_depth` 时实际 depth 15 不满足，但设 `max_depth=6` 后 depth 满足、SoA 可运行并为深度 6 三模型中该模型最快（填充率 0.279，按 `max_depth≤8` 豁免填充率下限、补齐后叶数组 128,000 B ≤ 预算，现已进入 auto 候选并在 E7 中被选中）。
    - LightGBM compact 去重路径是标量 per-tree，无 SIMD feature supply，故 `soa_dedup_blend` 不可用。
@@ -556,7 +556,7 @@ AWS 全部组合 `n_gt_1e4=0`，`max_abs_err` 与本地一致（1.91e-6~7.80e-5�
    - `soa_dedup` 的叶表按最大深度补齐，深度大或树多时内存上升；已用 `estimated_dedup_bytes` 做预算门禁，但估算与实际编译产物可能有<5% 偏差，最终以 `.rodata` 实测为准。
 5. **性能与精度 tradeoff**：float32 误差典型 1e-06~1.1e-05（569 样本总体 max 8.73e-5、99.9 分位 8.33e-5；10,000 压力样本 max 8.50e-5、99.9 分位 7.61e-5，全部 `n_gt_1e4=0`）；需要严格双精度时用 `accum_double`（p50 约慢 5%~10%，误差可到 8.4e-08）。`partial4` 空闲重测后 p99 3.368 低于 float32 4.710 的 1.5 倍、误差 1.943e-6 介于两者之间，重评为可选中间项（默认仍 float32）；uint16/int16 量化、深度/尾部树截断、Q24/Q16 定点比较等仍淘汰，不作为默认路径。
 6. **旧文档数值**：`ADVANCED_METHODS.md`、`METHOD_BEST_SCENARIOS.md`、`treemodel2cpp_benchmark_summary.md` 中的旧延迟来自早期硬件/模型/编译口径，不能与新表混排。
-7. **多线程与批量**：单样本绑核场景下多线程普遍恶化 p99，不设默认、不新增单请求内多线程 API；跨样本 8 通道批量仅在批量 ≥16 时有约 4.6~5.7 倍吞吐收益（Zen3 合成模型）；AWS Ice Lake 跨样本 16 样本通道在 depth 6 批量≥16 时比 8 样本慢 7%~11%（无收益）、depth 10 批量≥16 快 1.42~1.54x，属批量调用实验口径，不纳入单样本 `predict` 默认路径与生产 `predict_batch`。多请求优先用 `predict_batch`；批量不可用时可用现有生成器把森林切成两个独立函数，由两个线程处理不同请求并写独立部分和再合并，详见“多请求部署口径与森林切分”。
+7. **多线程与批量**：单样本绑核场景下多线程普遍恶化 p99，不设默认、不新增单请求内多线程 API；跨样本 8 通道批量仅在批量 ≥16 时有约 4.6~5.7 倍吞吐收益（Zen3 合成模型）；AWS Ice Lake 跨样本 16 样本通道在 depth 6 批量≥16 时比 8 样本慢 7%~11%（无收益）、depth 10 批量≥16 快 1.42~1.54x；跨样本 8/16 通道已产品化为显式 `method="cross_sample_simd"` 的 `predict_batch_cols` 批量接口，不纳入单样本 `predict` 默认路径与 `auto`。多请求优先用 `predict_batch`；批量不可用时可用现有生成器把森林切成两个独立函数，由两个线程处理不同请求并写独立部分和再合并，详见“多请求部署口径与森林切分”。
 8. **AVX-512 编译目标风险**：AVX2 8 通道生成器在 Ice Lake 上用 `-march=icelake-server` 编译不保证更快（`oblivious_simd` 实测慢约 11.0%，blend_regroup 更快），16 通道生成器在深度 6 模型上也不快于 8 通道；发布前必须在目标机 benchmark，不能只凭 `-march=native` 或 AVX-512 可用性假定最快。
 
 ## 评审记录、已排除方案与 CPU/环境依赖边界
@@ -595,7 +595,7 @@ AWS 全部组合 `n_gt_1e4=0`，`max_abs_err` 与本地一致（1.91e-6~7.80e-5�
 | 指令集与生成器实现 | AVX2 与 AVX-512 可用性 | Zen3 无 AVX-512；AWS Ice Lake 16 通道生成器误差超限样本 0，深度 6 模型 p50 相对 8 通道为 0.99x~1.15x（不更快）；自动选型默认 8 通道 | SIMD 方法需 AVX2；16 通道显式 opt-in，不由 auto 启用 |
 | 多线程尾延迟 | 绑核、调度、cgroup 与 SMT | S7 绑核组 p99 全部恶化；不绑核仅两档达 1.5 倍；逐样本最大差为 0 | 不设默认、不新增接口；p99 数值仅本机口径 |
 | 自动选型结果 | 目标机构建期微基准 | 旧配置真实模型最大遗憾 1.006；深度 6 改护栏后 E7 重跑三模型遗憾 1.000/0.996/1.000；XGBoost 旧配置由静态 oblivious_simd 改为 branch_free | 选中方法随目标机变化，不写死全局默认 |
-| 批量吞吐幅度 | 跨样本实现与 CPU | Zen3 1000 树合成模型 depth 6/10 批量不小于 16 时 xs8 快 4.6~5.7 倍；AWS Ice Lake 同口径 xs16 在 depth 6 批量≥16 时比 xs8 慢 7%~11%（无收益），depth 10 批量≥16 快 1.42~1.54x | 批量幅度不作跨机保证；16 样本通道仅在 depth 10 批量场景有收益且为实验实现，单样本口径不变 |
+| 批量吞吐幅度 | 跨样本实现与 CPU | Zen3 1000 树合成模型 depth 6/10 批量不小于 16 时 xs8 快 4.6~5.7 倍；AWS Ice Lake 同口径 xs16 在 depth 6 批量≥16 时比 xs8 慢 7%~11%（无收益），depth 10 批量≥16 快 1.42~1.54x | 批量幅度不作跨机保证；跨样本 8/16 通道已产品化为显式 `cross_sample_simd`，`auto` 不启用，单样本口径不变 |
 
 依赖硬件或权限的项目保持阻塞：perf 硬件计数器需物理机（bare-metal）或 PMU 实例（Nitro 无 CPU PMU），16 通道更慢的微架构定量拆分因此无法验证；performance 调频需 cpufreq 写权限，本机关闭 SMT 需 root 权限。
 

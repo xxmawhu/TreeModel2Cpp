@@ -140,7 +140,7 @@ int main() {
 | `"avx512"` | 显式 16 通道 AVX-512F intrinsics（`__m512`，仅 float32） | `-mavx512f -mavx512vl` |
 | `"scalar"` | auto 不选 SIMD LUT 方法；显式指定 SIMD 方法报错 | 无 SIMD 强制 flags |
 
-`auto` 在 AVX-512 机器上仍选 8 通道生成器：AWS Ice Lake 深度 6 实测单样本树组 16 通道不优于 8 通道（CatBoost 慢 1.01x~1.15x，如 `blend_regroup` 1.138 vs 0.986 ns/tree；XGBoost 与 LightGBM 在 0.99x~1.01x 内），而 `-march=native` 仍可把 AVX2 源码的 blend 编译为 EVEX 指令。进一步用 256 位 ymm（AVX-512VL）跑 16 树组的 `blend_regroup` 与 ymm 8 通道、zmm 16 通道同机对照：CatBoost ymm16 0.998/1.066 慢于 ymm8 0.986/1.054，zmm16 1.140/1.202；XGBoost 三者 p50 5.258/5.258/5.266，LightGBM 14.370/14.320/14.408。ymm16 未快于 ymm8，确认单样本树组路径瓶颈在每树工作量与索引链而非 lane 宽度，`auto` 不启用 16 树组 ymm。跨样本实验生成器另测：16 样本通道在 depth 6 批量 ≥16 时比 8 样本慢 7%~11%，depth 10 批量 ≥16 时快 1.42~1.54x（见“多请求部署口径”）。需要 16 通道时显式传 `target_isa="avx512"`。
+`auto` 在 AVX-512 机器上仍选 8 通道生成器：AWS Ice Lake 深度 6 实测单样本树组 16 通道不优于 8 通道（CatBoost 慢 1.01x~1.15x，如 `blend_regroup` 1.138 vs 0.986 ns/tree；XGBoost 与 LightGBM 在 0.99x~1.01x 内），而 `-march=native` 仍可把 AVX2 源码的 blend 编译为 EVEX 指令。进一步用 256 位 ymm（AVX-512VL）跑 16 树组的 `blend_regroup` 与 ymm 8 通道、zmm 16 通道同机对照：CatBoost ymm16 0.998/1.066 慢于 ymm8 0.986/1.054，zmm16 1.140/1.202；XGBoost 三者 p50 5.258/5.258/5.266，LightGBM 14.370/14.320/14.408。ymm16 未快于 ymm8，确认单样本树组路径瓶颈在每树工作量与索引链而非 lane 宽度，`auto` 不启用 16 树组 ymm。跨样本路径已产品化为显式 `method="cross_sample_simd"`：列主序批量接口 `predict_batch_cols` 默认生成 AVX2 8 样本通道，显式 `target_isa="avx512"` 生成 AVX-512F 16 样本通道；AWS Ice Lake 实测 16 样本通道在 depth 6 批量 ≥16 时比 8 样本慢 7%~11%，depth 10 批量 ≥16 时快 1.42~1.54x（见“多请求部署口径”）。该方法不进入 `auto`（`auto` 为单样本构建期选型）；单样本树组需要 16 通道时显式传 `target_isa="avx512"`。
 
 ```python
 # 显式使用 16 通道 AVX-512F 生成器（仅 float32）
@@ -228,7 +228,7 @@ g++ -std=c++17 -O3 -march=native -fopenmp -o main main.cpp
 
 ### 多请求部署口径：批量优先，避免单请求内多线程
 
-- 多请求场景优先使用批量接口：生成器输出 `predict_batch`（`core/generator.py::_generate_batch_predict`，OpenMP `#pragma omp parallel for schedule(static)`，编译需加 `-fopenmp`）。Zen3 1000 树、100 特征合成模型上深度 6/10 批量不小于 16 时跨样本 8 通道吞吐快 4.6~5.7 倍；AWS Ice Lake 同口径补测 16 样本通道（AVX-512）：depth 6 批量 ≥16 时比 8 样本通道慢 7%~11%（未见收益），depth 10 批量 16/100/500 时快 1.42~1.54x；单样本 `predict` 不内建多线程。16 样本通道为实验生成器，未纳入生产 `predict_batch` 与 `auto`。
+- 多请求场景优先使用批量接口：生成器输出 `predict_batch`（`core/generator.py::_generate_batch_predict`，OpenMP `#pragma omp parallel for schedule(static)`，编译需加 `-fopenmp`）。Zen3 1000 树、100 特征合成模型上深度 6/10 批量不小于 16 时跨样本 8 通道吞吐快 4.6~5.7 倍；AWS Ice Lake 同口径补测 16 样本通道（AVX-512）：depth 6 批量 ≥16 时比 8 样本通道慢 7%~11%（未见收益），depth 10 批量 16/100/500 时快 1.42~1.54x；单样本 `predict` 不内建多线程。跨样本 8/16 通道已产品化为显式 `method="cross_sample_simd"`（`predict_batch_cols` 列主序批量接口，AVX2 8 通道，显式 `target_isa="avx512"` 为 16 通道），不进入 `auto`；16 通道建议用于 depth≥10 且批量 ≥16，depth 6 批量场景用 8 通道。
 - 批量不可用时的可行路径：把森林切成两个独立函数，各自处理不同请求并写独立部分和，末尾无锁合并，避免单请求内切分森林的同步开销（S7 已证单请求多线程绑核组 p99 全部恶化）。当前未作为公开 API 实现；现有生成器可对树子集分别生成 header，合成为两个独立函数。
 - 部分和合并误差：CatBoost 500 树分为 prefix/suffix 或 even/odd 各 250 棵树后合并，569 测试样本最大绝对误差 3.18e-6 / 3.60e-6，10,000 压力样本 2.23e-6 / 2.18e-6（单 header 为 4.43e-6 / 3.19e-6，量级相同，全部 `n_gt_1e4=0`）；差异仅来自 float32 求和顺序。
 - 多 header 同进程加载时必须使用唯一 namespace 与符号名，避免 `bench::predict` 一类符号互相劫持。
@@ -478,9 +478,9 @@ python3 tools/evaluate_blend_regroup.py \
 覆盖范围：
 
 - 模型与场景：CatBoost/XGBoost/LightGBM 各 500 棵树深度 6；CatBoost 深度 4/6/8/10、XGBoost 深度 4/6/8、LightGBM depth=6 num_leaves 15/31/63；合成 CatBoost 特征池 2~32。
-- 方法：主表 10 个生产方法 + `if_else`，以及 `auto` 构建期选型；覆盖 SIMD/标量、LUT/hybrid、blend/regroup、SoA/dedup。
+- 方法：主表 10 个生产方法 + `if_else`，以及 `auto` 构建期选型；覆盖 SIMD/标量、LUT/hybrid、blend/regroup、SoA/dedup；跨样本 `cross_sample_simd` 覆盖 AVX2/AVX-512 生成、混合深度、比较语义、base_score、尾样本与 `.so` 批量 C ABI。
 - 硬件与编译：Zen3（AVX2，g++ 13.3.0）与 Ice Lake 2 vCPU（g++ 15.2.0，AVX2 编译/原生/AVX-512 16 通道，含跨样本 16 样本通道）；每个配置报告 p50/p99、`.rodata`、最大绝对误差与 `n_gt_1e4`。
-- 正确性：已测组合 `n_gt_1e4=0`；569 测试样本 max 8.73e-5、99.9 分位 8.33e-5，10,000 压力样本 max 8.50e-5、99.9 分位 7.61e-5；`accum_double=True` 误差 8.44e-8。本地单元测试 77 项通过、11 项跳过。
+- 正确性：已测组合 `n_gt_1e4=0`；569 测试样本 max 8.73e-5、99.9 分位 8.33e-5，10,000 压力样本 max 8.50e-5、99.9 分位 7.61e-5；`accum_double=True` 误差 8.44e-8。单元测试覆盖与通过状态以 `pytest tests/` 及 CI 实测为准（不同模型库版本的可运行用例数不同，本文不写死数量）。
 
 | 局限/阻塞项 | 当前边界 | 解锁判据或说明 |
 |-------------|----------|----------------|
@@ -489,7 +489,7 @@ python3 tools/evaluate_blend_regroup.py \
 | 非 x86-64 架构 | 仅测 x86-64 AVX2/AVX-512，未测 ARM/NEON 等 | 新增架构需在目标机重跑同口径基准，不能外推当前延迟 |
 | float64 延迟表 | 主表均为 float32；`accum_double=True` 有正确性与历史性能数据（p50 约 +5%~10%） | 需要 float64 延迟结论时在目标机同口径复测 |
 | `if_else` 的 AWS 数据 | 仅本地 Zen3 补充实测，AWS 未测 | 如需跨 CPU 对照，在目标机按同 harness 补测 |
-| 跨样本 16 样本通道 | 仅 AWS Ice Lake 1000 树合成模型实验生成器；depth 6 批量 ≥16 时比 8 样本慢 7%~11%，depth 10 批量 ≥16 时快 1.42~1.54x | 未纳入生产接口；需要更宽场景时按同 harness 在目标机复测 |
+| 跨样本 16 样本通道 | 已产品化为 `method="cross_sample_simd"` + `predict_batch_cols`；AWS Ice Lake 1000 树合成模型实测 depth 6 批量 ≥16 时比 8 样本慢 7%~11%，depth 10 批量 ≥16 时快 1.42~1.54x | 默认 8 通道 AVX2；16 通道显式 `target_isa="avx512"`，建议 depth≥10 且批量 ≥16；`auto` 不启用跨样本方法 |
 | `auto` 选型结果 | 依赖目标机构建期微基准，表中为 Zen3 实测 | 目标机直接运行 `auto` 即按该机重选，不写死全局最快方法 |
 | 旧矩阵口径 | SoA/branch_free 矩阵为早期合成满二叉树口径（`N_FEATURES=100, N_SAMPLES=100, N_RUNS=3, N_ITER=5000`） | 仅展示树数/深度趋势，不与上方真实模型深度 6 表混比 |
 
@@ -591,7 +591,7 @@ python3 model2so.py --modelpath MODEL --savepath OUTPUT.so [OPTIONS]
 treemodel2cpp.build_so(
     model,                  # 模型对象
     save_path="model.so",   # 输出 .so 路径
-    method="auto",          # auto/soa/soa_dedup/soa_dedup_blend/branch_free/oblivious_scalar/oblivious_simd/oblivious_hybrid/oblivious_hybrid_blend/oblivious_simd_blend_regroup/oblivious_hybrid_blend_regroup
+    method="auto",          # auto/soa/soa_dedup/soa_dedup_blend/branch_free/oblivious_scalar/oblivious_simd/oblivious_hybrid/oblivious_hybrid_blend/oblivious_simd_blend_regroup/oblivious_hybrid_blend_regroup/cross_sample_simd
     float_type="float",     # "float" 或 "double"
     compiler="g++",         # g++ 路径
     std=None,               # C++ 标准 (None=自动检测)
@@ -644,8 +644,33 @@ $ ldd model.so
 | `method="oblivious_hybrid_blend_regroup"` | `oblivious_hybrid` + 每个 k 组内 blend + 亲和度重排 | float32 + SIMD；适合 k 混合森林 |
 | `method="soa_dedup"` | SoA + 层内重复条件去重，单条件层广播 | float32 + AVX2，`depth<=12`，去重判据与预算满足 |
 | `method="soa_dedup_blend"` | `soa_dedup` + 可广播层预广播静态 blend | 高对称/高去重森林（CatBoost、部分 XGBoost） |
+| `method="cross_sample_simd"` | 跨样本批量 SIMD：列主序 `predict_batch_cols`，AVX2 8 样本 / AVX-512 16 样本通道 | float32 + SIMD；显式 opt-in，不进入 `auto`；16 通道需 `target_isa="avx512"`，depth≥10 且批量≥16 有收益 |
 
-`soa`、`oblivious_simd*`、`oblivious_hybrid_blend*`、`soa_dedup*` 需要 SIMD 目标与 float32，`target_isa="scalar"` 或 `float_type="double"` 显式调用会报错。其余生成参数：`float_type="float"|"double"`（double 禁用 SIMD LUT）；`accum_double=True`（叶值存储不变，累加与 C++ `predict` 返回 double，`build_so` 最终单次舍入到 `float_type`，不支持 `cstyle=True`）；`group_size=None|0|正整数`（`branch_free`/`if_else` 每函数树数，`0` 不分组）。显式 `method` 直接生成对应方法，`auto` 才执行构建期微基准。
+`soa`、`oblivious_simd*`、`oblivious_hybrid_blend*`、`soa_dedup*`、`cross_sample_simd` 需要 SIMD 目标与 float32，`target_isa="scalar"` 或 `float_type="double"` 显式调用会报错（`cross_sample_simd` 也不支持 `accum_double=True` 与 `cstyle=True`）。其余生成参数：`float_type="float"|"double"`（double 禁用 SIMD LUT）；`accum_double=True`（叶值存储不变，累加与 C++ `predict` 返回 double，`build_so` 最终单次舍入到 `float_type`，不支持 `cstyle=True`）；`group_size=None|0|正整数`（`branch_free`/`if_else` 每函数树数，`0` 不分组）。显式 `method` 直接生成对应方法，`auto` 才执行构建期微基准。
+
+## 发布与一致性门禁
+
+发布全部通过命令行/CI 完成，不依赖网页操作：
+
+```bash
+# 1) 校验版本/方法/ISA/文档/发布链一致性（也由 pre-commit、commit-hook、CI 调用）
+python3 scripts/check_release_consistency.py
+
+# 2) 构建 sdist+wheel、校验归档内容并运行 twine check
+python3 scripts/release.py build
+
+# 3) 发布到 PyPI（版本已存在则跳过；缺凭证时退出码 2，加 --allow-missing-credentials 记 BLOCKED 跳过）
+TWINE_USERNAME=__token__ TWINE_PASSWORD=<pypi-token> python3 scripts/release.py publish
+# 也可使用 ~/.pypirc，或一次完成 check+build+publish：
+python3 scripts/release.py release
+
+# 4) 推 tag 触发 GitHub Actions release workflow（Trusted Publishing / OIDC，无需网页操作业务逻辑）
+git tag v0.3.0 && git push origin v0.3.0
+```
+
+- 本地每次 commit 的 post-commit hook 会调用 `scripts/release.py build` 并安装 wheel 到 `/opt/lib/site-packages/`，随后执行 `publish --allow-missing-credentials`：已发布版本自动跳过，缺少凭证时记录 `BLOCKED` 而不阻断提交。
+- `scripts/release.py` 在构建与上传前都会运行 `release_consistency`，保证 `pyproject.toml` 版本、`__version__`、方法/ISA 列表、CLI choices、README/docs 方法表、测试计数口径及发布链接线一致。
+- CI 见 `.github/workflows/ci.yml`（多 Python 版本 ruff/mypy/一致性/pytest）与 `.github/workflows/release.yml`（tag/workflow_dispatch 构建并发布 PyPI）。
 
 ## 版本兼容性
 

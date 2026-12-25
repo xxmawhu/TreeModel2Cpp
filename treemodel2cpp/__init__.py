@@ -18,6 +18,7 @@ from .core.parser import ModelParser
 from .core.tree import ObliviousTreeData, TreeData
 from .generators.c_generator import CGenerator
 from .generators.cpp_generator import CPPGenerator
+from .generators.cross_sample_simd_generator import CrossSampleSimdGenerator
 from .generators.oblivious_hybrid_generator import ObliviousHybridGenerator
 from .generators.oblivious_scalar_generator import ObliviousScalarGenerator
 from .generators.oblivious_simd_generator import ObliviousSimdGenerator
@@ -42,6 +43,7 @@ __all__ = [
     "Generator",
     "CPPGenerator",
     "CGenerator",
+    "CrossSampleSimdGenerator",
     "ObliviousScalarGenerator",
     "ObliviousSimdGenerator",
     "ObliviousHybridGenerator",
@@ -66,6 +68,7 @@ SUPPORTED_METHODS = (
     "oblivious_hybrid_blend_regroup",
     "soa_dedup",
     "soa_dedup_blend",
+    "cross_sample_simd",
 )
 SUPPORTED_FLOAT_TYPES = ("float", "double")
 
@@ -150,7 +153,9 @@ def _validate_method(method: str) -> None:
             f"  - 'oblivious_hybrid_blend_regroup': hybrid blend with per-k\n"
             f"    feature-affinity regrouping\n"
             f"  - 'soa_dedup': layer-condition deduplicated SoA (AVX2 float32)\n"
-            f"  - 'soa_dedup_blend': soa_dedup with pre-broadcast feature supply"
+            f"  - 'soa_dedup_blend': soa_dedup with pre-broadcast feature supply\n"
+            f"  - 'cross_sample_simd': cross-sample batch SIMD "
+            f"(8-lane AVX2 / 16-lane AVX-512 opt-in)"
         )
 
 
@@ -244,6 +249,7 @@ _SIMD_REQUIRED_METHODS = (
     "oblivious_hybrid_blend_regroup",
     "soa_dedup",
     "soa_dedup_blend",
+    "cross_sample_simd",
 )
 
 
@@ -302,6 +308,9 @@ def gen_header(
               per-k feature-affinity regrouping (SIMD float32)
             - "soa_dedup": layer-condition deduplicated SoA (float32)
             - "soa_dedup_blend": soa_dedup + pre-broadcast blend supply
+            - "cross_sample_simd": cross-sample batch SIMD (8-lane AVX2 by
+              default, 16-lane AVX-512 with target_isa="avx512"); exposes
+              predict_batch_cols for column-major batch inference
             - AVX2/float32 required for soa, oblivious_simd*,
               oblivious_hybrid_blend* and soa_dedup*
 
@@ -387,6 +396,13 @@ def gen_header(
 
     if accum_double and cstyle:
         raise ValueError("accum_double=True is not supported with cstyle=True")
+    if resolved_method == "cross_sample_simd" and cstyle:
+        raise ValueError("method='cross_sample_simd' is not supported with cstyle=True")
+    if resolved_method == "cross_sample_simd" and accum_double:
+        raise ValueError(
+            "method='cross_sample_simd' does not support accum_double=True; "
+            "use method='oblivious_simd' or 'branch_free' for double accumulation"
+        )
 
     if cstyle:
         generator: Generator = CGenerator(
@@ -394,6 +410,13 @@ def gen_header(
             namespace=namespace,
             method=resolved_method,  # type: ignore[arg-type]
             base_score=base_score,
+        )
+    elif resolved_method == "cross_sample_simd":
+        generator = CrossSampleSimdGenerator(
+            namespace=namespace,
+            base_score=base_score,
+            use_strict_lt=use_strict_lt,
+            simd_isa=generator_isa,
         )
     elif resolved_method == "oblivious_scalar":
         generator = ObliviousScalarGenerator(
@@ -535,7 +558,7 @@ def build_so(
                 "oblivious_scalar", "oblivious_simd", "oblivious_hybrid",
                 "oblivious_hybrid_blend", "oblivious_simd_blend_regroup",
                 "oblivious_hybrid_blend_regroup", "soa_dedup",
-                "soa_dedup_blend"
+                "soa_dedup_blend", "cross_sample_simd"
         float_type: "float" or "double" (default: "float")
         extra_flags: Additional compiler flags (optional)
         compiler: Path to g++ executable (default: "g++")
@@ -605,6 +628,7 @@ def build_so(
         "oblivious_hybrid_blend_regroup",
         "soa_dedup",
         "soa_dedup_blend",
+        "cross_sample_simd",
     )
     if resolved_method not in supported_for_so:
         logger.warning(
@@ -640,7 +664,9 @@ def build_so(
             target_isa=resolved_isa,
         )
 
-        wrapper_code = _generate_wrapper_cpp(float_type, n_features)
+        wrapper_code = _generate_wrapper_cpp(
+            float_type, n_features, method=resolved_method
+        )
         with open(wrapper_path, "w") as f:
             f.write(wrapper_code)
 
@@ -686,15 +712,27 @@ def build_so(
     return save_path
 
 
-def _generate_wrapper_cpp(float_type: str, n_features: int) -> str:
-    """Generate C++ wrapper with extern C predict function."""
-    return f"""// Generated wrapper for C API
+def _generate_wrapper_cpp(float_type: str, n_features: int, method: str = "") -> str:
+    """Generate C++ wrapper with extern C predict function.
+
+    For cross_sample_simd, also expose the column-major batch API so callers
+    of the shared library can use the cross-sample vector lanes.
+    """
+    wrapper = f"""// Generated wrapper for C API
 #include "model_impl.hpp"
 
 extern "C" {float_type} predict({float_type}* fv) {{
     return ml::predict(fv, {n_features});
 }}
 """
+    if method == "cross_sample_simd":
+        wrapper += """
+extern "C" void predict_batch_cols(
+    const float* cols, int stride, int start, int n_samples, float* out) {
+    ml::predict_batch_cols(cols, stride, start, n_samples, out);
+}
+"""
+    return wrapper
 
 
 def _check_static_libstdcpp(compiler: str, tmp_dir: Path | None = None) -> bool:
@@ -820,6 +858,7 @@ def _get_compile_flag_candidates(
         "oblivious_hybrid_blend",
         "oblivious_simd_blend_regroup",
         "oblivious_hybrid_blend_regroup",
+        "cross_sample_simd",
     ):
         if simd_isa == "avx512":
             opt_levels = [

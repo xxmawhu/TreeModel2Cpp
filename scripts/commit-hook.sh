@@ -64,6 +64,10 @@ lint_stage() {
         log ERROR lint "mypy failed"
         failed=1
     fi
+    if ! "$PYTHON" "$REPO_ROOT/scripts/check_release_consistency.py" >>"$LOG_FILE" 2>&1; then
+        log ERROR lint "release consistency check failed"
+        failed=1
+    fi
     if [[ ${#sh_files[@]} -gt 0 ]]; then
         if ! /opt/miniconda3/bin/shellcheck --severity=warning "${sh_files[@]}" >>"$LOG_FILE" 2>&1; then
             log ERROR lint "shellcheck failed: ${sh_files[*]}"

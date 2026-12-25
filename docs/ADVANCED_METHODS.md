@@ -20,6 +20,7 @@ treemodel2cpp 通过少量参数控制代码生成。`method` 决定生成哪种
 | `oblivious_hybrid_blend_regroup` | `oblivious_hybrid` + 每个 k 组内的预广播 blend + 特征亲和度重排 | float32 + SIMD 目标 | 适合 k 混合森林；按 k 组内 8/16 树一组重排 |
 | `soa_dedup` | SoA + 层内重复 `(feature, threshold)` 条件去重，单条件层直接广播 | float32 + AVX2，`depth<=12`，去重判据与预算满足 | 高对称/高去重森林（CatBoost、部分 XGBoost）可减少 `.rodata` 与延迟 |
 | `soa_dedup_blend` | `soa_dedup` 的可广播层改用预广播静态 blend 特征供给 | 同 `soa_dedup`，且去重判据满足 | 适合高去重且大量可广播层的模型 |
+| `cross_sample_simd` | 跨样本批量 SIMD，生成 `predict_batch_cols` 列主序批量接口；AVX2 8 样本通道，显式 `target_isa="avx512"` 为 AVX-512F 16 样本通道 | float32 + SIMD 目标；显式 opt-in，不进入 `auto` | 多请求批量场景：depth≥10 且批量 ≥16 时 16 通道实测快 1.42~1.54x；depth 6 批量场景慢 7%~11%，用 8 通道；单样本 `predict` 兼容标量路径 |
 
 ### 2. `target_isa`：目标 CPU 指令集与 lane 宽度
 
@@ -47,7 +48,8 @@ treemodel2cpp 通过少量参数控制代码生成。`method` 决定生成哪种
 ### 4. 参数组合约束
 
 - `method` 显式指定时不做 `auto` 构建期微基准，按指定方法生成；`auto` 才运行候选编译/计时。
-- `soa`、`oblivious_simd*`、`oblivious_hybrid_blend*`、`soa_dedup*` 需要 SIMD 目标与 float32：`target_isa="scalar"` 或 `float_type="double"` 显式调用会报错。
+- `soa`、`oblivious_simd*`、`oblivious_hybrid_blend*`、`soa_dedup*`、`cross_sample_simd` 需要 SIMD 目标与 float32：`target_isa="scalar"` 或 `float_type="double"` 显式调用会报错。
+- `cross_sample_simd` 不支持 `accum_double=True` 与 `cstyle=True`；`build_so` 生成 `.so` 时同时导出 `predict` 与 `predict_batch_cols`，批量特征为列主序 `cols[f*stride + start + s]`，尾样本走标量循环。
 - `oblivious_simd*` 要求全部树同 k，或 padded LUT 字节在预算内；混合 k 请使用 `oblivious_hybrid*`。
 - `oblivious_hybrid*` 与 `soa_dedup*` 的 LUT/内存预算、深度、去重护栏由 `auto` 静态判定；显式方法需自行确认模型满足条件。
 - `blend_regroup` 方法只改变 float32 求和顺序，不保证逐位一致；需要逐位一致时使用非 regroup 方法。

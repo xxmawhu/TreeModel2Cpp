@@ -62,20 +62,7 @@ Output:
         "--method",
         type=str,
         default="auto",
-        choices=[
-            "auto",
-            "soa",
-            "branch_free",
-            "if_else",
-            "oblivious_scalar",
-            "oblivious_simd",
-            "oblivious_hybrid",
-            "oblivious_hybrid_blend",
-            "oblivious_simd_blend_regroup",
-            "oblivious_hybrid_blend_regroup",
-            "soa_dedup",
-            "soa_dedup_blend",
-        ],
+        choices=list(treemodel2cpp.SUPPORTED_METHODS),
         help="Implementation method (default: auto - selects optimal based on model)",
     )
     parser.add_argument(

@@ -5,7 +5,7 @@
 
 ## 项目职责与边界
 
-- 项目角色：**dev+release**（Python 包开发与 PyPI 发布）。发布目标为 PyPI 分发名 `treemodel2cpp`，不写入 `/opt/`。
+- 项目角色：**dev+release**（Python 包开发与发布）。发布目标为 PyPI 分发名 `treemodel2cpp` 与平台共享目录 `/opt/lib/site-packages/`（包 `treemodel2cpp`）。
 - 项目级别：`base_lib=true`（Python 基础库，供其他项目调用），其余维度为 false。
 - 功能：接手旧项目 `tree-model-deploy`，将 LightGBM / XGBoost / CatBoost 树模型转换为 C/C++ 头文件与独立 `.so`；
   提供 Python API 与命令行工具，发布到 PyPI，并维护 Notion 文档。

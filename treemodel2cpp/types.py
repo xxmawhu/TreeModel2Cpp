@@ -15,6 +15,7 @@ MethodType = Literal[
     "oblivious_hybrid_blend_regroup",
     "soa_dedup",
     "soa_dedup_blend",
+    "cross_sample_simd",
 ]
 FloatType = Literal["float", "double"]
 
