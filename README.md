@@ -140,7 +140,7 @@ int main() {
 | `"avx512"` | 显式 16 通道 AVX-512F intrinsics（`__m512`，仅 float32） | `-mavx512f -mavx512vl` |
 | `"scalar"` | auto 不选 SIMD LUT 方法；显式指定 SIMD 方法报错 | 无 SIMD 强制 flags |
 
-`auto` 在 AVX-512 机器上仍选 8 通道生成器：AWS Ice Lake 深度 6 实测 16 通道不优于 8 通道（CatBoost 慢 1.01x~1.15x，如 `blend_regroup` 1.138 vs 0.986 ns/tree；XGBoost 与 LightGBM 在 0.99x~1.01x 内），而 `-march=native` 仍可把 AVX2 源码的 blend 编译为 EVEX 指令。进一步用 256 位 ymm（AVX-512VL）跑 16 树组的 `blend_regroup` 与 ymm 8 通道、zmm 16 通道同机对照：CatBoost ymm16 0.998/1.066 慢于 ymm8 0.986/1.054，zmm16 1.140/1.202；XGBoost 三者 p50 5.258/5.258/5.266，LightGBM 14.370/14.320/14.408。ymm16 未快于 ymm8，确认瓶颈在每树工作量与索引链而非 lane 宽度，`auto` 不启用 16 树组 ymm。需要 16 通道时显式传 `target_isa="avx512"`。
+`auto` 在 AVX-512 机器上仍选 8 通道生成器：AWS Ice Lake 深度 6 实测单样本树组 16 通道不优于 8 通道（CatBoost 慢 1.01x~1.15x，如 `blend_regroup` 1.138 vs 0.986 ns/tree；XGBoost 与 LightGBM 在 0.99x~1.01x 内），而 `-march=native` 仍可把 AVX2 源码的 blend 编译为 EVEX 指令。进一步用 256 位 ymm（AVX-512VL）跑 16 树组的 `blend_regroup` 与 ymm 8 通道、zmm 16 通道同机对照：CatBoost ymm16 0.998/1.066 慢于 ymm8 0.986/1.054，zmm16 1.140/1.202；XGBoost 三者 p50 5.258/5.258/5.266，LightGBM 14.370/14.320/14.408。ymm16 未快于 ymm8，确认单样本树组路径瓶颈在每树工作量与索引链而非 lane 宽度，`auto` 不启用 16 树组 ymm。跨样本实验生成器另测：16 样本通道在 depth 6 批量 ≥16 时比 8 样本慢 7%~11%，depth 10 批量 ≥16 时快 1.42~1.54x（见“多请求部署口径”）。需要 16 通道时显式传 `target_isa="avx512"`。
 
 ```python
 # 显式使用 16 通道 AVX-512F 生成器（仅 float32）
@@ -228,7 +228,7 @@ g++ -std=c++17 -O3 -march=native -fopenmp -o main main.cpp
 
 ### 多请求部署口径：批量优先，避免单请求内多线程
 
-- 多请求场景优先使用批量接口：生成器输出 `predict_batch`（`core/generator.py::_generate_batch_predict`，OpenMP `#pragma omp parallel for schedule(static)`，编译需加 `-fopenmp`）。深度 6/10 批量不小于 16 时跨样本 8 通道吞吐快 4.6~5.7 倍；单请求 `predict` 不内建多线程。
+- 多请求场景优先使用批量接口：生成器输出 `predict_batch`（`core/generator.py::_generate_batch_predict`，OpenMP `#pragma omp parallel for schedule(static)`，编译需加 `-fopenmp`）。Zen3 1000 树、100 特征合成模型上深度 6/10 批量不小于 16 时跨样本 8 通道吞吐快 4.6~5.7 倍；AWS Ice Lake 同口径补测 16 样本通道（AVX-512）：depth 6 批量 ≥16 时比 8 样本通道慢 7%~11%（未见收益），depth 10 批量 16/100/500 时快 1.42~1.54x；单样本 `predict` 不内建多线程。16 样本通道为实验生成器，未纳入生产 `predict_batch` 与 `auto`。
 - 批量不可用时的可行路径：把森林切成两个独立函数，各自处理不同请求并写独立部分和，末尾无锁合并，避免单请求内切分森林的同步开销（S7 已证单请求多线程绑核组 p99 全部恶化）。当前未作为公开 API 实现；现有生成器可对树子集分别生成 header，合成为两个独立函数。
 - 部分和合并误差：CatBoost 500 树分为 prefix/suffix 或 even/odd 各 250 棵树后合并，569 测试样本最大绝对误差 3.18e-6 / 3.60e-6，10,000 压力样本 2.23e-6 / 2.18e-6（单 header 为 4.43e-6 / 3.19e-6，量级相同，全部 `n_gt_1e4=0`）；差异仅来自 float32 求和顺序。
 - 多 header 同进程加载时必须使用唯一 namespace 与符号名，避免 `bench::predict` 一类符号互相劫持。
@@ -310,7 +310,7 @@ g++ -std=c++17 -O3 -march=native -fopenmp -o main main.cpp
 - **XGBoost `branch_free` 旧值 0.882 ns/tree 已核查更正**：旧基准使用 XGBoost 默认 `min_child_weight=1`，在 469 样本上后期 Hessian 衰减，500 棵树中有 370 棵退化为深度 1 树桩，平均叶数 2.964，实际最大深度仅 5。`branch_free` 实测的是浅树延迟，不能代表深度 6。设 `min_child_weight=0, lambda=0` 后 500 棵树全部深度 6，`branch_free` 为 8.016 ns/tree，SoA 为 5.150 ns/tree。
 - **LightGBM 深度修正**：旧配置 `num_leaves=31/63/127` 未设 `max_depth`，实际最大深度 15（437 棵树），因此当时记作“depth 15 无法运行 SoA”。设 `max_depth=6` 后实际最大深度为 6，SoA 可生成并实测 5.110 ns/tree；`oblivious_simd`/`oblivious_simd_blend_regroup` 仍因 max k=23 > 20 不可用，`oblivious_hybrid*` 可用但慢于 SoA。
 - **SoA 护栏与自动选型**：`max_depth≤8` 时豁免填充率下限，改为比较补齐后叶数组 `n_trees×2^max_depth×float_bytes ≤ 262,144 B`；深度 6 的三个模型均为 500×64×4=128,000 B，因此 `soa` 进入 `auto` 候选。XGBoost 与 LightGBM 深度 6 的旧护栏遗憾 1.56/2.66 已消除；`最大遗憾 1.006` 仅适用于旧模型配置（XGBoost 默认 `min_child_weight=1` 浅树、LightGBM 未设 `max_depth`）。`max_depth>8` 仍保留填充率≥0.5 护栏。
-- 已测方法 Zen3 与 AWS 结果均 `n_gt_1e4=0`；569 测试样本最大绝对误差 8.73e-5、10,000 压力样本 8.50e-5；`if_else` 本地误差 2.55e-6~5.34e-5。完整方法结果、区间与兄弟核重测、AWS AVX2 编译对照、16 通道与 ymm16 对照见 [docs/OPTIMIZATION_HISTORY_AND_LIMITS.md](docs/OPTIMIZATION_HISTORY_AND_LIMITS.md) 的“深度 6 同口径重测”小节。
+- 已测方法 Zen3 与 AWS 结果均 `n_gt_1e4=0`；569 测试样本最大绝对误差 8.73e-5、10,000 压力样本 8.50e-5；`if_else` 本地误差 2.55e-6~5.34e-5。完整方法结果、区间与兄弟核重测、AWS AVX2 编译对照、16 通道（树组与跨样本）与 ymm16 对照、E8 可行键修正与阈值编号化见 [docs/OPTIMIZATION_HISTORY_AND_LIMITS.md](docs/OPTIMIZATION_HISTORY_AND_LIMITS.md) 的“深度 6 同口径重测”与“阶段 5C”小节。
 
 跨 CPU 最快方法概览（均取上表各模型同机 p50 最低）：
 
@@ -375,7 +375,7 @@ g++ -std=c++17 -O3 -march=native -fopenmp -o main main.cpp
 | LightGBM | `oblivious_hybrid_blend` | 14.304 / 20.438 | 14.384 / 20.134 | 1.01x |
 | LightGBM | `oblivious_hybrid_blend_regroup` | 14.332 / 19.722 | 14.468 / 20.666 | 1.01x |
 
-16 通道在 CatBoost 上慢 1.01x~1.15x（500/500 棵全走 LUT，宽度惩罚随 LUT 覆盖树数增加），XGBoost/LightGBM 在 0.99x~1.01x 内（深度 6 LUT 覆盖仅 2~20/500 棵）；因此 `target_isa="auto"` 固定选 8 通道，16 通道仅显式 opt-in。
+16 通道在 CatBoost 上慢 1.01x~1.15x（500/500 棵全走 LUT，宽度惩罚随 LUT 覆盖树数增加），XGBoost/LightGBM 在 0.99x~1.01x 内（深度 6 LUT 覆盖仅 2~20/500 棵）；因此 `target_isa="auto"` 固定选 8 通道，16 通道仅显式 opt-in。此处“16 通道”指单样本树组宽度（一次处理 16 棵树）；跨样本 16 样本通道（一次处理 16 个样本）的 AWS 补测结果不同：depth 6 批量 ≥16 时慢 7%~11%，depth 10 批量 ≥16 时快 1.42~1.54x，见“多请求部署口径”。
 
 ##### 16 树组 ymm（AVX-512VL）vs ymm 8 通道 vs zmm 16 通道
 
@@ -413,6 +413,8 @@ ymm16 未快于 ymm8（CatBoost 0.998 vs 0.986），三种宽度基本持平；1
 
 - 消融（CatBoost `blend_regroup` 基线 1.122/1.582）：索引换常数 0.620（降 44.7%）、LUT 换常数保留 gather 1.062（降 39.7%）、特征换常数 0.760（降 32.3%）、去 gather 常量累加 0.640；objdump 内层循环基线 5,678 条（向量 3,141 / 标量 2,537），当前索引已在向量域累加（`vpor` 258、`vpand` 285、无 `vmovmskps` 标量移位）。两层合并索引 1.082 但 p99 2.244 退化，不接入；组间交错 1.122 无收益；LUT gather 三变体 p50 1.162~1.222 均慢于现状，保留现状。
 - 树组静态统计：16 树组 mean d=3.946（>3.3 阈值）、per-tree blend 1.096；32 树组 mean d=6.467、per-tree blend 0.986，但布码与寄存器压力无收益，不实现。相同结构树对 5,758/124,750=4.62%（<10%）、死层 0/3,000=0%（前提：breast_cancer 全样本、值域有界），不实现。Q24 决策翻转 1/1,707,000 且 int32 溢出值 63,277，Q16 翻转 202/1,707,000（trunc 189），不实现。叶值压缩 + popcount rank 不实现（只读 285,760 B 在 L2 内，收益有限），保留为硬预算时备选。
+- 阈值编号化（SoA 节点 5 B→2 B）：每层建全局条件表、节点存 uint16 条件号，`.rodata` 降 26.8%~31.5%（285,760→195,872 / 196,720 / 209,056 B），但 p50 延迟升 19.8%~22.7%（CatBoost 5.030/5.972→6.172/6.952、XGBoost 5.170/6.992→6.192/8.436、LightGBM 5.130/5.350→6.252/6.412 ns/tree），误差不变、`n_gt_1e4=0`；瓶颈在依赖链与条件号间接寻址，不采用。原预测“约 150 KB、2.7 ns/tree”未成立（实际 195,872~209,056 B、6.172~6.252 ns/tree）。
+- E8 完美哈希边界修正：同一特征多个阈值冲突会使部分 mask 不可达，可行键可少于 2^k；但非对称树可行键仍远大于叶数 L（深度 6 全树 feasible/叶：XGBoost 35,245.9x、LightGBM 3,698.4x；k≤20/12 子集 2,024.3x / 125.8x），CHD/PTHash 不能降到 O(L)。CatBoost 对称树可行键仅省 16.1%（32,000→26,834），CHD 下界 214,672 B 超过 dense 值表 128,000 B，PTHash 下界 120,753 B 仅省约 5.7% 且增加间接查表；保留 k≤12 dense、k>12 packed 分界。
 
 #### blend_regroup 特征亲和度普适性
 
@@ -477,7 +479,7 @@ python3 tools/evaluate_blend_regroup.py \
 
 - 模型与场景：CatBoost/XGBoost/LightGBM 各 500 棵树深度 6；CatBoost 深度 4/6/8/10、XGBoost 深度 4/6/8、LightGBM depth=6 num_leaves 15/31/63；合成 CatBoost 特征池 2~32。
 - 方法：主表 10 个生产方法 + `if_else`，以及 `auto` 构建期选型；覆盖 SIMD/标量、LUT/hybrid、blend/regroup、SoA/dedup。
-- 硬件与编译：Zen3（AVX2，g++ 13.3.0）与 Ice Lake 2 vCPU（g++ 15.2.0，AVX2 编译/原生/AVX-512 16 通道）；每个配置报告 p50/p99、`.rodata`、最大绝对误差与 `n_gt_1e4`。
+- 硬件与编译：Zen3（AVX2，g++ 13.3.0）与 Ice Lake 2 vCPU（g++ 15.2.0，AVX2 编译/原生/AVX-512 16 通道，含跨样本 16 样本通道）；每个配置报告 p50/p99、`.rodata`、最大绝对误差与 `n_gt_1e4`。
 - 正确性：已测组合 `n_gt_1e4=0`；569 测试样本 max 8.73e-5、99.9 分位 8.33e-5，10,000 压力样本 max 8.50e-5、99.9 分位 7.61e-5；`accum_double=True` 误差 8.44e-8。本地单元测试 77 项通过、11 项跳过。
 
 | 局限/阻塞项 | 当前边界 | 解锁判据或说明 |
@@ -487,6 +489,7 @@ python3 tools/evaluate_blend_regroup.py \
 | 非 x86-64 架构 | 仅测 x86-64 AVX2/AVX-512，未测 ARM/NEON 等 | 新增架构需在目标机重跑同口径基准，不能外推当前延迟 |
 | float64 延迟表 | 主表均为 float32；`accum_double=True` 有正确性与历史性能数据（p50 约 +5%~10%） | 需要 float64 延迟结论时在目标机同口径复测 |
 | `if_else` 的 AWS 数据 | 仅本地 Zen3 补充实测，AWS 未测 | 如需跨 CPU 对照，在目标机按同 harness 补测 |
+| 跨样本 16 样本通道 | 仅 AWS Ice Lake 1000 树合成模型实验生成器；depth 6 批量 ≥16 时比 8 样本慢 7%~11%，depth 10 批量 ≥16 时快 1.42~1.54x | 未纳入生产接口；需要更宽场景时按同 harness 在目标机复测 |
 | `auto` 选型结果 | 依赖目标机构建期微基准，表中为 Zen3 实测 | 目标机直接运行 `auto` 即按该机重选，不写死全局最快方法 |
 | 旧矩阵口径 | SoA/branch_free 矩阵为早期合成满二叉树口径（`N_FEATURES=100, N_SAMPLES=100, N_RUNS=3, N_ITER=5000`） | 仅展示树数/深度趋势，不与上方真实模型深度 6 表混比 |
 
