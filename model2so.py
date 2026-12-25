@@ -69,6 +69,12 @@ Output:
             "if_else",
             "oblivious_scalar",
             "oblivious_simd",
+            "oblivious_hybrid",
+            "oblivious_hybrid_blend",
+            "oblivious_simd_blend_regroup",
+            "oblivious_hybrid_blend_regroup",
+            "soa_dedup",
+            "soa_dedup_blend",
         ],
         help="Implementation method (default: auto - selects optimal based on model)",
     )
@@ -98,6 +104,13 @@ Output:
         default=None,
         help="Additional compiler flags",
     )
+    parser.add_argument(
+        "--target_isa",
+        type=str,
+        default="auto",
+        choices=list(treemodel2cpp.SUPPORTED_TARGET_ISAS),
+        help="Target CPU ISA budget (default: auto)",
+    )
 
     args = parser.parse_args()
 
@@ -121,7 +134,12 @@ Output:
         sys.exit(1)
 
     logger.info(f"Model type: {type(model).__module__}.{type(model).__name__}")
-    logger.info(f"Building .so with method={args.method}, compiler={args.compiler}")
+    logger.info(
+        "Building .so with method={}, compiler={}, target_isa={}",
+        args.method,
+        args.compiler,
+        args.target_isa,
+    )
 
     extra_flags = args.extra_flags or []
 
@@ -134,6 +152,7 @@ Output:
             extra_flags=extra_flags,
             compiler=args.compiler,
             std=args.std,
+            target_isa=args.target_isa,
         )
         logger.info(f"Success: {so_path}")
         logger.info(f"Size: {so_path.stat().st_size / 1024:.1f} KB")

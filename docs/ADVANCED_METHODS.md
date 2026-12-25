@@ -1,167 +1,72 @@
 # 高级方法详解
 
-treemodel2cpp 支持多种实现方法，以下是不常用但可能适用于特定场景的方法。
+treemodel2cpp 通过少量参数控制代码生成。`method` 决定生成哪种推理方法，`target_isa` 决定目标 CPU 指令集与生成器 lane 宽度，`float_type`、`accum_double`、`group_size` 控制数值与代码组织。所有参数均可在 `gen_header`、`build_so`、`select_method`、`analyze_auto_selection` 或命令行 `model2so.py` 中使用。
 
-## 方法总览
+## 接口参数与生成方法对照
 
-| 方法 | 延迟 (ns/tree) | 代码体积 | 数据体积 | 编译选项 | 精度 | AVX2 |
-|------|---------------|---------|---------|---------|------|------|
-| **oblivious_simd** | **2.15** | 极小 | 大 (LUT) | `-O3 -mavx2` | 精确 | 必须 |
-| **oblivious_scalar** | **2.65** | 极小 | 大 (LUT) | `-O3` | 精确 | 否 |
-| **if_else** | **3-30** | 大 | 无 | `-Os` | 精确 | 否 |
-| **simd** | 7.45 | 大 | 小 | `-O3 -mavx2` | 精确 | 必须 |
-| **bool_opr** | 28.79 | 中 | 无 | `-Os` | 精确 | 否 |
+### 1. `method`：生成方法
 
-## oblivious_scalar — 对称树 LUT 查表
+| `method` | 生成的代码 | 适用条件 | 说明 |
+|----------|------------|----------|------|
+| `auto`（默认） | 根据模型统计生成可行候选，在目标机器编译并计时后生成最快候选 | 无 | 默认在 AVX2 机器上使用 8 通道候选；`target_isa="avx512"` 时使用 16 通道候选；标量机器使用标量候选 |
+| `soa` | Depth-major SoA 布局 + 8 树 SIMD 遍历 | float32 + SIMD 目标（`avx2` 或显式 `avx512`），推荐 `depth<=12`、填充率高的森林 | 代码体积小，适合较大模型；深度大或稀疏森林可能不如 `branch_free` |
+| `branch_free` | 三元表达式展开的逐树计算 | 任意模型 | 无 LUT 内存；小模型代码紧凑、延迟低，是 `auto` 的兜底候选 |
+| `if_else` | 逐树 `if-else` 条件分支 | 任意模型 | 代码直接、易于核对，但树多时指令缓存压力大 |
+| `oblivious_scalar` | 每棵树生成 LUT，标量索引查表 | 对称树（如 CatBoost）或低 k 树 | 不依赖 SIMD；`k` 过大时 LUT 超出缓存/内存预算 |
+| `oblivious_simd` | 同 k 或 padded 预算内的 oblivious LUT + 多树 SIMD 并行查表/累加 | float32 + SIMD 目标（`avx2` 或显式 `avx512`） | AVX2 8 通道；显式 `avx512` 时 16 通道；混合 k 会被补齐到 `2^max_k` |
+| `oblivious_hybrid` | 按 k 分组生成 LUT 子命名空间（SIMD 或标量），剩余树用 `branch_free` 遍历 | 任意模型；尤其 k 混合森林 | 按 k 分组不补齐，避免混合 k 时 LUT 膨胀 |
+| `oblivious_hybrid_blend` | `oblivious_hybrid` 的 LUT 组改用预广播特征向量 + 编译期静态掩码 blend 供给特征 | float32 + SIMD 目标 | blend 替代 `vgather`/标量装载；AVX2 8 通道，显式 `avx512` 时 16 通道 |
+| `oblivious_simd_blend_regroup` | `oblivious_simd` + 预广播 blend + 生成前按特征亲和度重排树组 | float32 + SIMD 目标 | 减少同层 `vblend` 次数；重排只改变 float32 累加顺序，误差仍在容差内 |
+| `oblivious_hybrid_blend_regroup` | `oblivious_hybrid` + 每个 k 组内的预广播 blend + 特征亲和度重排 | float32 + SIMD 目标 | 适合 k 混合森林；按 k 组内 8/16 树一组重排 |
+| `soa_dedup` | SoA + 层内重复 `(feature, threshold)` 条件去重，单条件层直接广播 | float32 + AVX2，`depth<=12`，去重判据与预算满足 | 高对称/高去重森林（CatBoost、部分 XGBoost）可减少 `.rodata` 与延迟 |
+| `soa_dedup_blend` | `soa_dedup` 的可广播层改用预广播静态 blend 特征供给 | 同 `soa_dedup`，且去重判据满足 | 适合高去重且大量可广播层的模型 |
 
-**原理**: 将树转为对称树 (每层统一分裂条件)，生成查找表 (LUT)。推理时按特征值组合索引 LUT，O(1) 查表。
+### 2. `target_isa`：目标 CPU 指令集与 lane 宽度
 
-```python
-import treemodel2cpp
+| `target_isa` | 解析行为 | 生成器 | 编译 flags |
+|--------------|----------|--------|------------|
+| `auto`（默认） | 读取 `/proc/cpuinfo`：有 AVX2 → `avx2`，否则 `scalar`；`auto` 不自动选择 16 通道 | AVX2 8 通道生成器 | `-march=native -mavx2` 等 |
+| `avx2` | 显式使用 8 通道 | `__m256` AVX2 intrinsics | `-march=native -mavx2` 等 |
+| `avx512` | 显式使用 16 通道（仅 float32） | `__m512` AVX-512F intrinsics + AVX-512VL 编译 flags | `-march=native -mavx512f -mavx512vl` |
+| `scalar` | 不启用 SIMD LUT；显式指定仅 SIMD 方法会抛 `ValueError` | 标量 LUT/遍历 | 无 SIMD 强制 flags |
 
-# 检查 k 值 (唯一 split 数)
-k_values = treemodel2cpp.get_oblivious_k_values(model)
-max_k = max(k_values)
+`auto` 在 Ice Lake 等 AVX-512 CPU 上仍选择 8 通道（`-march=native` 会把 256-bit blend 降为 EVEX `vblendmps`），原因见 `OPTIMIZATION_HISTORY_AND_LIMITS.md` 的 AWS Ice Lake 16 通道实测：16 通道在全部测试模型上慢于 8 通道。需要 16 通道时必须显式 `target_isa="avx512"`。`avx512` 仅支持 `float_type="float"`；`double` 会走标量/遍历路径。
 
-if max_k <= 12:
-    treemodel2cpp.gen_header(model, save_path="model.hpp", method="oblivious_scalar")
-else:
-    print(f"Max k={max_k}, oblivious methods not feasible")
-```
+### 3. `float_type`、`accum_double` 与 `group_size`
 
-**最佳场景**: CatBoost 原生对称树，或 LightGBM/XGBoost 树的 k ≤ 12 (LUT < 16 KB，适合 L1 Cache)。
+| 参数 | 取值 | 对应生成行为 |
+|------|------|--------------|
+| `float_type` | `"float"`（默认） | LUT、特征向量与累加使用 float32；启用 SIMD LUT 与 blend 路径 |
+| `float_type` | `"double"` | 使用 double 实现；SIMD LUT 方法不可用，`auto` 回退标量/遍历 |
+| `accum_double` | `False`（默认） | 按 `float_type` 累加；`gen_header` 的 C++ `predict` 返回 `float_type` |
+| `accum_double` | `True` | 叶值仍按 `float_type` 存储，但累加使用 double，降低长森林 float32 求和漂移；`gen_header` 的 C++ `predict` 返回 `double`；`build_so` 的 C ABI 仍在返回前单次舍入到 `float_type`；不支持 `cstyle=True` |
+| `group_size` | `None`（默认） | `branch_free`/`if_else` 自动决定每函数树数 |
+| `group_size` | `0` | 不分组（每棵树独立函数） |
+| `group_size` | 正整数 | 每函数组合指定数量树（常用 5~50） |
 
-**劣势**: 非 CatBoost 模型的 k 通常 12-46，LUT 过大。
+### 4. 参数组合约束
 
-编译:
-```bash
-g++ -std=c++17 -O3 -o main main.cpp
-```
+- `method` 显式指定时不做 `auto` 构建期微基准，按指定方法生成；`auto` 才运行候选编译/计时。
+- `soa`、`oblivious_simd*`、`oblivious_hybrid_blend*`、`soa_dedup*` 需要 SIMD 目标与 float32：`target_isa="scalar"` 或 `float_type="double"` 显式调用会报错。
+- `oblivious_simd*` 要求全部树同 k，或 padded LUT 字节在预算内；混合 k 请使用 `oblivious_hybrid*`。
+- `oblivious_hybrid*` 与 `soa_dedup*` 的 LUT/内存预算、深度、去重护栏由 `auto` 静态判定；显式方法需自行确认模型满足条件。
+- `blend_regroup` 方法只改变 float32 求和顺序，不保证逐位一致；需要逐位一致时使用非 regroup 方法。
+- 命令行等价参数：`python3 model2so.py --modelpath MODEL --savepath OUT.so --method METHOD --target_isa ISA --float_type TYPE`。
 
-## oblivious_simd — 对称树 SIMD 并行查表
-
-**原理**: 与 `oblivious_scalar` 相同的对称树转换，但用 AVX2 8 路并行查表和累加。
-
-**性能**: **所有方法中最快** (2.15 ns/tree)
-
-```python
-treemodel2cpp.gen_header(model, save_path="model.hpp", method="oblivious_simd")
-```
-
-编译:
-```bash
-g++ -std=c++17 -O3 -mavx2 -o main main.cpp
-```
-
-**适用条件**: 同 `oblivious_scalar`，需要 AVX2 支持。
-
-## if_else — 条件分支
-
-**原理**: 每棵树生成独立的 `if-else` 递归函数，编译器内联展开。
-
-| 指标 | 值 |
-|------|-----|
-| 延迟 (10树) | 2.29 ns/tree |
-| 延迟 (100树) | 14.81 ns/tree |
-| 延迟 (900树) | 30.16 ns/tree |
-
-**最佳场景**: 小模型 (≤50树)。代码量小、编译快、无外部依赖。
-
-**劣势**: 树数量增长时代码体积膨胀 → 指令缓存 miss → 延迟非线性增长。
-
-```python
-treemodel2cpp.gen_header(model, save_path="model.hpp", method="if_else")
-```
-
-编译:
-```bash
-g++ -std=c++17 -Os -o main main.cpp
-```
-
-## simd — AVX2 Forest Traversal
-
-**原理**: 将所有树合并为平坦数组，用 AVX2 gather 指令同时遍历 8 棵树。
-
-**状态**: **实验性**。浅树 (depth≤5) 比标量方法慢 (双重 gather 开销 > 并行收益)。
-
-```python
-# 可选: remap 特征 ID，高频特征映射到 0-7
-treemodel2cpp.gen_header(model, save_path="model.hpp", method="simd", remap_features=True)
-remap = treemodel2cpp.get_feature_remap()
-```
-
-编译:
-```bash
-g++ -std=c++17 -O3 -mavx2 -o main main.cpp
-```
-
-## bool_opr — 布尔乘法
-
-**原理**: 计算所有叶子值的布尔乘积累加。与 `branch_free` 的区别是使用 `*` 运算符而非三元表达式。
-
-**状态**: **不推荐**。延迟是 branch_free 的 2.6x，无任何优势。
-
----
-
-## oblivious_hybrid — 按树混合 LUT + 遍历
-
-**原理**: 对森林中每棵树按 `k = 唯一 (feature, threshold) 对数` 分组；满足 k ≤ k_cap 的树按相同 k 分组生成 LUT（AVX2 + float32 用 SIMD，否则标量），其余树用 `branch_free` 遍历代码。避免把不同 k 的树统一填充到全森林最大 k 造成 LUT 膨胀。
-
-**auto 判据**: k ≤ 20；预算默认 256 KiB；从 `k_cap=12` 向下扫描 `Σ2^k_t×4` 累积曲线直到满足预算；部分树入选时选择 `oblivious_hybrid`。`analyze_auto_selection(model)` 返回 `k_histogram`、`k_cumulative`、`k_cap`、`lut_memory_bytes`、`fill_rate`、`estimated_soa_bytes`。
-
----
-
-## oblivious_hybrid_blend — oblivious_hybrid + 预广播静态 blend
-
-**原理**: 与 `oblivious_hybrid` 相同的按 k 分组 LUT + 遍历结构，但特征供给改为预广播特征向量 + 编译期静态掩码 `_mm256_blendv_ps`，替代 `vgather`/标量装载。AVX2 可用时由 auto 作为额外候选纳入，构建期实测决定是否优于 `oblivious_hybrid`。
-
-## soa_dedup — 层条件去重 + AVX2
-
-**原理**: 对 SoA（按深度组织、8 树 SIMD）森林，把每层内跨树重复的 `(feature, threshold)` 条件合并为共享条件表，用 `cid` 索引；某层全部树只含单一条件时直接广播比较。适用护栏：`max_depth ≤ 12`、float32、AVX2、去重判据 `d1_share ≥ 0.5` 或（填充率 ≥ 0.5 且对称度 ≥ 0.8），且预估去重字节 ≤ 内存预算。
-
-## soa_dedup_blend — soa_dedup + 预广播静态 blend
-
-**原理**: 在 `soa_dedup` 基础上，对可广播层使用预广播特征向量 + 静态掩码 blend 供给特征。CatBoost 与高去重 XGBoost 上可显著降低 `.rodata` 与延迟；是否选用由构建期微基准实测决定。
-
-## 方法选择决策流程
+## auto 选择流程
 
 ```
-auto 选择流程:
+auto 选择流程（target_isa="auto" 解析为 avx2/scalar；avx512 需显式指定）:
   1. oblivious LUT 判据（k ≤ 20，按 k 分组 LUT 字节 ≤ 预算）:
-     - 同 k 且 padded n_trees×2^max_k×4 ≤ 预算: AVX2 且 float32 → oblivious_simd；否则 oblivious_scalar
-     - k 混合：oblivious_hybrid（按 k 分组不补齐）；AVX2 时增加 oblivious_hybrid_blend
-  2. SoA 护栏: max_depth ≤ 12 且 填充率 ≥ 0.5 且 预估只读字节 ≤ 预算 → soa
-  3. 去重护栏: d1_share ≥ 0.5 或 (填充率 ≥ 0.5 且对称度 ≥ 0.8)，max_depth ≤ 12、float32、AVX2、预估 dedup 字节 ≤ 预算
-     → soa_dedup；AVX2 再加 soa_dedup_blend
+     - 同 k 且 padded n_trees×2^max_k×4 ≤ 预算: SIMD 目标且 float32 → oblivious_simd 与 oblivious_simd_blend_regroup；否则 oblivious_scalar
+     - k 混合：oblivious_hybrid（按 k 分组不补齐）；SIMD 目标时增加 oblivious_hybrid_blend 与 oblivious_hybrid_blend_regroup
+     - SIMD 生成器 lane 宽度随目标 ISA：auto/avx2=8 通道、显式 avx512=16 通道
+  2. SoA 护栏: SIMD 目标且 float32、max_depth ≤ 12 且 填充率 ≥ 0.5 且 预估只读字节 ≤ 预算 → soa
+  3. 去重护栏: d1_share ≥ 0.5 或 (填充率 ≥ 0.5 且对称度 ≥ 0.8)，max_depth ≤ 12、float32、SIMD 目标、预估 dedup 字节 ≤ 预算
+     → soa_dedup；SIMD 目标再加 soa_dedup_blend
   4. branch_free 恒可用
   5. 默认 measure=True：在目标机器编译并计时所有可行候选，选最快者
+```
 
 完整优化过程、失败方案、局限性、其他机器复现与结果合并流程见
 [docs/OPTIMIZATION_HISTORY_AND_LIMITS.md](OPTIMIZATION_HISTORY_AND_LIMITS.md)。
-```
-
-## 性能对比
-
-### 不同规模延迟对比 (depth=5)
-
-| Trees | if_else (ns/tree) | branch_free (ns/tree) | soa (ns/tree) |
-|-------|-------------------|----------------------|---------------|
-| 10 | 3.52 | 39.3 | - |
-| 50 | 11.55 | 37.1 | - |
-| 100 | 14.81 | 10.63 | ~5 |
-| 900 | 29.47 | 12.13 | 5.12 |
-
-### float vs double
-
-| 类型 | 延迟 (ns) | 差异 |
-|------|----------|------|
-| float | 424.19 | 基准 |
-| double | 441.65 | +4.1% |
-
-### Python vs C++ 加速比
-
-| 树数量 | Python (μs) | C++ (μs) | 加速比 |
-|-------|------------|---------|-------|
-| 10 | 178.3 | 0.54 | 330x |
-| 50 | 177.1 | 4.42 | 40x |
-| 100 | 183.5 | 17.74 | 10x |

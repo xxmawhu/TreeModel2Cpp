@@ -97,15 +97,19 @@ def feasible_candidates(plan: AutoPlan) -> list[str]:
     if plan.lut_tree_indices:
         selected_ks = {plan.k_values[i] for i in plan.lut_tree_indices}
         padded_fits_budget = plan.padded_simd_lut_bytes <= plan.memory_budget_bytes
-        if not plan.traversal_tree_indices and (
+        uniform_simd = not plan.traversal_tree_indices and (
             len(selected_ks) <= 1 or padded_fits_budget
-        ):
+        )
+        if uniform_simd:
             candidates.append(
                 "oblivious_simd" if plan.simd_enabled else "oblivious_scalar"
             )
+            if plan.simd_enabled:
+                candidates.append("oblivious_simd_blend_regroup")
         candidates.append("oblivious_hybrid")
         if plan.simd_enabled:
             candidates.append("oblivious_hybrid_blend")
+            candidates.append("oblivious_hybrid_blend_regroup")
     return candidates
 
 
@@ -118,6 +122,8 @@ def _generate_candidate_header(
     base_score: float,
     use_strict_lt: bool,
     supports_avx2: bool,
+    supports_avx512: bool = False,
+    simd_isa: str = "avx2",
 ) -> None:
     namespace = _BENCH_NAMESPACE
     if method == "branch_free":
@@ -140,6 +146,16 @@ def _generate_candidate_header(
             float_type=float_type,
             base_score=base_score,
             use_strict_lt=use_strict_lt,
+            simd_isa=simd_isa,
+        ).generate(trees, output_path)
+    elif method == "oblivious_simd_blend_regroup":
+        ObliviousSimdGenerator(
+            namespace=namespace,
+            float_type=float_type,
+            base_score=base_score,
+            use_strict_lt=use_strict_lt,
+            feature_mode="blend_regroup",
+            simd_isa=simd_isa,
         ).generate(trees, output_path)
     elif method == "oblivious_scalar":
         ObliviousScalarGenerator(
@@ -155,6 +171,8 @@ def _generate_candidate_header(
             base_score=base_score,
             use_strict_lt=use_strict_lt,
             supports_avx2=supports_avx2,
+            supports_avx512=supports_avx512,
+            simd_isa=simd_isa,
         ).generate(trees, output_path)
     elif method == "oblivious_hybrid_blend":
         ObliviousHybridGenerator(
@@ -163,7 +181,20 @@ def _generate_candidate_header(
             base_score=base_score,
             use_strict_lt=use_strict_lt,
             supports_avx2=supports_avx2,
+            supports_avx512=supports_avx512,
             feature_mode="blend",
+            simd_isa=simd_isa,
+        ).generate(trees, output_path)
+    elif method == "oblivious_hybrid_blend_regroup":
+        ObliviousHybridGenerator(
+            namespace=namespace,
+            float_type=float_type,
+            base_score=base_score,
+            use_strict_lt=use_strict_lt,
+            supports_avx2=supports_avx2,
+            supports_avx512=supports_avx512,
+            feature_mode="blend_regroup",
+            simd_isa=simd_isa,
         ).generate(trees, output_path)
     elif method == "soa_dedup":
         SoaDedupGenerator(
@@ -286,6 +317,8 @@ def benchmark_candidates(
     base_score: float,
     use_strict_lt: bool,
     supports_avx2: bool,
+    supports_avx512: bool = False,
+    simd_isa: str = "avx2",
     compiler: str = "g++",
 ) -> dict[str, float]:
     """Generate, compile and time candidate predictors on this machine.
@@ -317,6 +350,8 @@ def benchmark_candidates(
                 base_score=base_score,
                 use_strict_lt=use_strict_lt,
                 supports_avx2=supports_avx2,
+                supports_avx512=supports_avx512,
+                simd_isa=simd_isa,
             )
             so_path = tmp / f"{method}.so"
             wrapper = (
@@ -335,6 +370,8 @@ def benchmark_candidates(
             ]
             if supports_avx2:
                 flags.append("-mavx2")
+            if supports_avx512:
+                flags.extend(["-mavx512f", "-mavx512vl"])
             flags += ["-x", "c++", "-o", str(so_path), "-"]
             proc = subprocess.run(
                 flags, input=wrapper, capture_output=True, text=True, timeout=300
@@ -430,6 +467,8 @@ def measure_auto_plan(
         model_key,
         plan.float_type,
         plan.supports_avx2,
+        plan.supports_avx512,
+        plan.simd_isa,
         tuple(candidates),
     )
     cached = _CACHE.get(key)
@@ -443,6 +482,8 @@ def measure_auto_plan(
         base_score=base_score,
         use_strict_lt=use_strict_lt,
         supports_avx2=plan.supports_avx2,
+        supports_avx512=plan.supports_avx512,
+        simd_isa=plan.simd_isa,
         compiler=compiler,
     )
     best_method = min(timings, key=lambda m: (timings[m], candidates.index(m)))

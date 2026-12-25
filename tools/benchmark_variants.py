@@ -53,6 +53,8 @@ ALL_METHODS: list[MethodType] = [
     "oblivious_scalar",
     "oblivious_hybrid",
     "oblivious_hybrid_blend",
+    "oblivious_simd_blend_regroup",
+    "oblivious_hybrid_blend_regroup",
 ]
 DEFAULT_MODELS = (
     "catboost",
@@ -157,7 +159,11 @@ def _method_guardrail_reason(method: str, model: object) -> str | None:
     if method in ("soa", "soa_dedup", "soa_dedup_blend"):
         if plan.max_depth > 12:
             return f"max_depth={plan.max_depth} exceeds SoA limit 12"
-    if method in ("oblivious_simd", "oblivious_scalar"):
+    if method in (
+        "oblivious_simd",
+        "oblivious_scalar",
+        "oblivious_simd_blend_regroup",
+    ):
         if max_k > 20:
             return f"max k={max_k} exceeds oblivious LUT limit 20"
     return None

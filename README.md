@@ -119,13 +119,33 @@ int main() {
 `method="auto"`（默认）按可计算护栏生成可行候选，并在目标机器上做构建期微基准选出最快方法：
 
 1. **oblivious LUT**：每棵树计算 k = 唯一 `(feature, threshold)` 对数；仅考虑 k ≤ 20。预算默认 256 KiB。按 k 分组计算 LUT 字节；`oblivious_simd` 会补齐到 `2^max_k`，仅在全部树同 k 或 padded 字节 `n_trees×2^max_k×4 ≤ 预算` 时进入候选：
-   - 同 k 且 AVX2 + float32 → `oblivious_simd`，否则 `oblivious_scalar`
-   - k 混合 → `oblivious_hybrid`（按 k 分组不补齐），AVX2 时增加 `oblivious_hybrid_blend`
-2. **SoA 护栏**：`max_depth ≤ 12`、填充率 `总叶数/(树数×2^max_depth) ≥ 0.5`、预估只读字节 ≤ 预算 → `soa`
+   - 同 k 且 SIMD 目标（AVX2/AVX-512）+ float32 → `oblivious_simd`，否则 `oblivious_scalar`；SIMD + float32 时增加 `oblivious_simd_blend_regroup`
+   - k 混合 → `oblivious_hybrid`（按 k 分组不补齐），SIMD 时增加 `oblivious_hybrid_blend` 与 `oblivious_hybrid_blend_regroup`
+2. **SoA 护栏**：SIMD 目标且 float32、`max_depth ≤ 12`、填充率 `总叶数/(树数×2^max_depth) ≥ 0.5`、预估只读字节 ≤ 预算 → `soa`
 3. **层去重护栏**：`d1_share ≥ 0.5` 或（填充率 ≥ 0.5 且对称度 ≥ 0.8），`max_depth ≤ 12`、float32、AVX2，且预估 dedup 字节 ≤ 预算 → `soa_dedup`（AVX2 再加 `soa_dedup_blend`）
 4. `branch_free` 恒可用；`auto` 编译并计时可行候选后选择最快者
 
 调用 `treemodel2cpp.analyze_auto_selection(model)` 可读取 `k_histogram`、`lut_memory_bytes`、`padded_simd_lut_bytes`、`fill_rate`、`estimated_soa_bytes`、`dedup_eligible`、`d1_share`、`symmetry_score`、`estimated_dedup_bytes` 与选型 `reason`。
+
+### 目标 CPU 参数 (`target_isa`)
+
+`gen_header`、`build_so`、`select_method`、`analyze_auto_selection` 都接受一个简单的 `target_isa` 参数，自动决定支持的算子集、生成器 lane 宽度与编译 flags：
+
+| `target_isa` | 生成行为 | 编译 flags |
+|--------------|----------|------------|
+| `"auto"`（默认） | 读取 `/proc/cpuinfo`：有 AVX2 用 8 通道、否则标量；`-march=native` 让 Ice Lake 等自动使用 EVEX blend 降级 | 对应 ISA |
+| `"avx2"` | 8 通道 AVX2 intrinsics（`__m256`） | `-mavx2` |
+| `"avx512"` | 显式 16 通道 AVX-512F intrinsics（`__m512`，仅 float32） | `-mavx512f -mavx512vl` |
+| `"scalar"` | auto 不选 SIMD LUT 方法；显式指定 SIMD 方法报错 | 无 SIMD 强制 flags |
+
+`auto` 在 AVX-512 机器上仍选 8 通道生成器：AWS Ice Lake 实测 16 通道在全部测试模型上慢于 8 通道（如 CatBoost `blend_regroup` 1.142 vs 0.988 ns/tree），而 `-march=native` 仍可把 AVX2 源码的 blend 编译为 EVEX 指令。需要 16 通道时显式传 `target_isa="avx512"`。
+
+```python
+# 显式使用 16 通道 AVX-512F 生成器（仅 float32）
+treemodel2cpp.build_so(model, save_path="model.so", target_isa="avx512")
+# 显式限定 AVX2 部署兼容（例如发布到只保证 AVX2 的机器）
+treemodel2cpp.build_so(model, save_path="model.so", target_isa="avx2")
+```
 
 优化过程、失败方案、性能边界、BLOCKED 项与其他机器复现/结果合并流程见 [docs/OPTIMIZATION_HISTORY_AND_LIMITS.md](docs/OPTIMIZATION_HISTORY_AND_LIMITS.md)；跨机器统一基准脚本：`python3 tools/benchmark_variants.py`。
 
@@ -289,6 +309,7 @@ python3 model2so.py --modelpath MODEL --savepath OUTPUT.so [OPTIONS]
   --std STANDARD       C++ 标准: c++14, c++17, c++20, c++23 (默认: 自动检测最高)
   --float_type TYPE    浮点类型: float (默认), double
   --extra_flags FLAGS  额外编译器参数
+  --target_isa ISA     目标 CPU 指令集: auto (默认), avx2, avx512, scalar
 ```
 
 ## Python API
@@ -301,12 +322,13 @@ python3 model2so.py --modelpath MODEL --savepath OUTPUT.so [OPTIONS]
 treemodel2cpp.build_so(
     model,                  # 模型对象
     save_path="model.so",   # 输出 .so 路径
-    method="auto",          # auto/soa/soa_dedup/soa_dedup_blend/branch_free/oblivious_scalar/oblivious_simd/oblivious_hybrid/oblivious_hybrid_blend
+    method="auto",          # auto/soa/soa_dedup/soa_dedup_blend/branch_free/oblivious_scalar/oblivious_simd/oblivious_hybrid/oblivious_hybrid_blend/oblivious_simd_blend_regroup/oblivious_hybrid_blend_regroup
     float_type="float",     # "float" 或 "double"
     compiler="g++",         # g++ 路径
     std=None,               # C++ 标准 (None=自动检测)
     extra_flags=None,       # 额外编译参数
     accum_double=False,     # 叶值累加用 double（返回仍为 float_type）
+    target_isa="auto",      # auto/avx2/avx512/scalar，自动选生成器与编译 flags
 )
 ```
 
@@ -322,6 +344,7 @@ treemodel2cpp.gen_header(
     method="auto",          # 同上
     group_size=None,        # branch_free 分组大小 (None=自动)
     accum_double=False,     # 叶值累加用 double，predict 返回 double（不支持 cstyle=True）
+    target_isa="auto",      # auto/avx2/avx512/scalar
 )
 ```
 
@@ -334,19 +357,26 @@ $ ldd model.so
 
 静态链接 libstdc++ 和 libgcc，仅依赖 libc.so，可在任意 Linux 系统上运行。
 
-## 其他方法
+## 参数与生成方法对照
 
-详见 [docs/ADVANCED_METHODS.md](docs/ADVANCED_METHODS.md):
+`method` 的全部可选值及对应生成代码（详细约束与 `target_isa` 组合见 [docs/ADVANCED_METHODS.md](docs/ADVANCED_METHODS.md)）：
 
-| 方法 | 适用场景 |
-|------|---------|
-| `if_else` | 小模型 (≤50树) |
-| `oblivious_scalar` | CatBoost 对称树 |
-| `oblivious_simd` | CatBoost 对称树 + AVX2 (2.15 ns/tree, 最快) |
-| `oblivious_hybrid` | 森林内 k 分布跨度大：低 k 分组 LUT + 高 k `branch_free` 遍历 |
-| `oblivious_hybrid_blend` | `oblivious_hybrid` 的预广播 + 静态 blend 特征供给版本（AVX2） |
-| `soa_dedup` | 高对称/高去重森林（CatBoost、部分 XGBoost）：层内条件去重 + AVX2，需 `depth ≤ 12` |
-| `soa_dedup_blend` | `soa_dedup` + 广播层预广播静态 blend 特征供给（AVX2） |
+| 参数 | 生成代码/含义 | 适用场景与约束 |
+|------|---------------|----------------|
+| `method="auto"` | 生成可行候选并在目标机编译计时后选最快者 | SIMD 目标 + float32 时纳入 oblivious/soa 候选；默认 8 通道，显式 `target_isa="avx512"` 时 16 通道 |
+| `method="soa"` | Depth-major SoA + 多树 SIMD 遍历 | float32 + SIMD；较大模型、`depth<=12`、填充率高的森林 |
+| `method="branch_free"` | 三元表达式逐树计算 | 任意模型；无 LUT，`auto` 兜底 |
+| `method="if_else"` | 逐树 `if-else` 分支 | 小模型或需直接核对生成代码 |
+| `method="oblivious_scalar"` | 逐树 LUT 标量查表 | 对称树/低 k 树，不依赖 SIMD |
+| `method="oblivious_simd"` | 同 k 或 padded 预算内 LUT + 多树 SIMD 查表 | float32 + SIMD；8/16 通道随 `target_isa`；混合 k 可能补齐 LUT |
+| `method="oblivious_hybrid"` | 按 k 分组 LUT + `branch_free` 剩余树 | k 混合森林，按 k 分组不补齐 |
+| `method="oblivious_hybrid_blend"` | `oblivious_hybrid` + 预广播特征 + 静态 mask blend | float32 + SIMD；blend 替代 gather/标量装载 |
+| `method="oblivious_simd_blend_regroup"` | `oblivious_simd` + blend + 特征亲和度重排树组 | float32 + SIMD；减少 blend 次数，误差仍在容差内 |
+| `method="oblivious_hybrid_blend_regroup"` | `oblivious_hybrid` + 每个 k 组内 blend + 亲和度重排 | float32 + SIMD；适合 k 混合森林 |
+| `method="soa_dedup"` | SoA + 层内重复条件去重，单条件层广播 | float32 + AVX2，`depth<=12`，去重判据与预算满足 |
+| `method="soa_dedup_blend"` | `soa_dedup` + 可广播层预广播静态 blend | 高对称/高去重森林（CatBoost、部分 XGBoost） |
+
+`soa`、`oblivious_simd*`、`oblivious_hybrid_blend*`、`soa_dedup*` 需要 SIMD 目标与 float32，`target_isa="scalar"` 或 `float_type="double"` 显式调用会报错。其余生成参数：`float_type="float"|"double"`（double 禁用 SIMD LUT）；`accum_double=True`（叶值存储不变，累加与 C++ `predict` 返回 double，`build_so` 最终单次舍入到 `float_type`，不支持 `cstyle=True`）；`group_size=None|0|正整数`（`branch_free`/`if_else` 每函数树数，`0` 不分组）。显式 `method` 直接生成对应方法，`auto` 才执行构建期微基准。
 
 ## 版本兼容性
 

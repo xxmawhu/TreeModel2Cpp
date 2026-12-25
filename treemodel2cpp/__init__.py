@@ -11,7 +11,7 @@ from .auto_method import (
     get_model_stats,
     select_method,
 )
-from .core.auto_plan import AutoPlan
+from .core.auto_plan import SUPPORTED_TARGET_ISAS, AutoPlan, resolve_target_isa
 from .core.generator import Generator
 from .core.model_utils import ModelType, detect_model_type, get_n_features
 from .core.parser import ModelParser
@@ -33,6 +33,8 @@ __all__ = [
     "select_method",
     "analyze_auto_selection",
     "AutoPlan",
+    "SUPPORTED_TARGET_ISAS",
+    "resolve_target_isa",
     "get_compile_hints",
     "TreeData",
     "ObliviousTreeData",
@@ -60,6 +62,8 @@ SUPPORTED_METHODS = (
     "oblivious_simd",
     "oblivious_hybrid",
     "oblivious_hybrid_blend",
+    "oblivious_simd_blend_regroup",
+    "oblivious_hybrid_blend_regroup",
     "soa_dedup",
     "soa_dedup_blend",
 )
@@ -134,13 +138,17 @@ def _validate_method(method: str) -> None:
             f"Invalid method: '{method}'. "
             f"Supported methods: {SUPPORTED_METHODS}\n"
             f"  - 'auto': Automatically select optimal method (recommended)\n"
-            f"  - 'soa': Depth-major SoA (best for large models)\n"
+            f"  - 'soa': Depth-major SoA with AVX2 float32 (best for large models)\n"
             f"  - 'branch_free': Ternary operators (best for small models)\n"
             f"  - 'if_else': Conditionals (simple, exact)\n"
             f"  - 'oblivious_scalar': LUT lookup (for symmetric trees)\n"
-            f"  - 'oblivious_simd': AVX2 8-tree parallel (for symmetric trees)\n"
+            f"  - 'oblivious_simd': SIMD LUT parallel (8/16-lane per target_isa)\n"
             f"  - 'oblivious_hybrid': per-tree LUT groups + traversal remainder\n"
             f"  - 'oblivious_hybrid_blend': hybrid with pre-broadcast feature supply\n"
+            f"  - 'oblivious_simd_blend_regroup': oblivious_simd with pre-broadcast\n"
+            f"    blend and feature-affinity regrouping\n"
+            f"  - 'oblivious_hybrid_blend_regroup': hybrid blend with per-k\n"
+            f"    feature-affinity regrouping\n"
             f"  - 'soa_dedup': layer-condition deduplicated SoA (AVX2 float32)\n"
             f"  - 'soa_dedup_blend': soa_dedup with pre-broadcast feature supply"
         )
@@ -228,6 +236,35 @@ def _validate_group_size(group_size: int | None) -> None:
         )
 
 
+_SIMD_REQUIRED_METHODS = (
+    "soa",
+    "oblivious_simd",
+    "oblivious_hybrid_blend",
+    "oblivious_simd_blend_regroup",
+    "oblivious_hybrid_blend_regroup",
+    "soa_dedup",
+    "soa_dedup_blend",
+)
+
+
+def _validate_method_target_isa(
+    method: str, resolved_isa: str, float_type: str
+) -> None:
+    """Validate that an explicit method is compatible with the target ISA."""
+    if method in _SIMD_REQUIRED_METHODS and resolved_isa == "scalar":
+        raise ValueError(
+            f"method='{method}' requires a SIMD target_isa; "
+            "use target_isa='avx2'/'avx512' or a scalar-compatible method "
+            "('branch_free', 'oblivious_scalar', 'oblivious_hybrid')"
+        )
+    if method in _SIMD_REQUIRED_METHODS and float_type != "float":
+        raise ValueError(
+            f"method='{method}' requires float_type='float' "
+            "(SIMD paths use 32-bit float lanes); use 'oblivious_scalar', "
+            "'branch_free' or 'auto'"
+        )
+
+
 def gen_header(
     model: Any,
     *,
@@ -238,6 +275,7 @@ def gen_header(
     method: MethodType = "auto",
     group_size: int | None = None,
     accum_double: bool = False,
+    target_isa: str = "auto",
 ) -> None:
     """Generate C/C++ header file from trained tree model.
 
@@ -249,16 +287,23 @@ def gen_header(
         float_type: "float" or "double"
         method: Implementation method (default: "auto"):
             - "auto": Automatically select optimal method
-            - "soa": Depth-major SoA (best for large models, depth>=3, trees>=500)
+            - "soa": Depth-major SoA with AVX2 float32 (best for large
+              models, depth>=3, trees>=500)
             - "branch_free": Ternary operators (best for small models)
             - "if_else": Conditionals (simple, exact)
             - "oblivious_scalar": LUT lookup (for CatBoost/symmetric trees)
-            - "oblivious_simd": AVX2 8-tree parallel (for CatBoost)
+            - "oblivious_simd": SIMD LUT parallel (8/16 lanes per target_isa)
             - "oblivious_hybrid": per-tree LUT groups + traversal remainder
             - "oblivious_hybrid_blend": oblivious_hybrid + pre-broadcast blend
-              feature supply (E3 candidate)
-            - "soa_dedup": layer-condition deduplicated SoA (AVX2 float32)
+              feature supply
+            - "oblivious_simd_blend_regroup": oblivious_simd + pre-broadcast
+              blend + feature-affinity regrouping (SIMD float32)
+            - "oblivious_hybrid_blend_regroup": oblivious_hybrid + blend +
+              per-k feature-affinity regrouping (SIMD float32)
+            - "soa_dedup": layer-condition deduplicated SoA (float32)
             - "soa_dedup_blend": soa_dedup + pre-broadcast blend supply
+            - AVX2/float32 required for soa, oblivious_simd*,
+              oblivious_hybrid_blend* and soa_dedup*
 
             Note: "auto" applies computable oblivious LUT criteria
             (per-tree k<=20, cumulative sum(2^k_t * 4) within memory budget,
@@ -271,6 +316,14 @@ def gen_header(
             storage at float_type. Reduces float32 summation drift for all
             supported C++ generators; returns double from predict(). Not
             supported with cstyle=True.
+        target_isa: Target CPU instruction-set budget (default: "auto"):
+            - "auto": detect AVX2 from /proc/cpuinfo and use the 8-lane
+              generator (with -march=native, so AVX-512 hosts still get EVEX
+              blend lowering); falls back to scalar without AVX2
+            - "avx2": 8-lane AVX2 LUT generation (-mavx2)
+            - "avx512": explicit 16-lane AVX-512F LUT generation
+              (-mavx512f -mavx512vl, float32 only)
+            - "scalar": disable SIMD LUT paths in auto selection
 
     Raises:
         TypeError: If model is None or unsupported type
@@ -292,27 +345,30 @@ def gen_header(
     _validate_namespace(namespace)
     _validate_cstyle(cstyle)
     _validate_group_size(group_size)
+    resolved_isa = resolve_target_isa(target_isa)
+    supports_avx2 = resolved_isa != "scalar"
+    supports_avx512 = resolved_isa == "avx512"
 
     save_path = Path(save_path)
 
     # Handle auto method selection
     resolved_method: str = method
     if resolved_method == "auto":
-        resolved_method = select_method(model, float_type=float_type)
-        logger.info(f"Auto-selected method: {resolved_method}")
-    if (
-        resolved_method
-        in (
-            "oblivious_simd",
-            "soa_dedup",
-            "soa_dedup_blend",
+        resolved_method = select_method(
+            model,
+            float_type=float_type,
+            supports_avx2=supports_avx2,
+            supports_avx512=supports_avx512,
         )
-        and float_type != "float"
-    ):
-        raise ValueError(
-            f"method='{resolved_method}' requires float_type='float' "
-            "(AVX2 uses 32-bit float lanes); use 'oblivious_scalar', 'soa' or 'auto'"
+        logger.info(
+            "Auto-selected method: {} (target_isa={})",
+            resolved_method,
+            resolved_isa,
         )
+    _validate_method_target_isa(resolved_method, resolved_isa, float_type)
+    generator_isa = (
+        "avx512" if resolved_isa == "avx512" and float_type == "float" else "avx2"
+    )
 
     parser = ModelParser()
     trees = parser.parse(model)
@@ -345,24 +401,40 @@ def gen_header(
             use_strict_lt=use_strict_lt,
             accum_double=accum_double,
         )
-    elif resolved_method == "oblivious_simd":
+    elif resolved_method in ("oblivious_simd", "oblivious_simd_blend_regroup"):
         generator = ObliviousSimdGenerator(
             namespace=namespace,
             float_type=float_type,
             base_score=base_score,
             use_strict_lt=use_strict_lt,
             accum_double=accum_double,
+            feature_mode=(
+                "blend_regroup"
+                if resolved_method == "oblivious_simd_blend_regroup"
+                else "gather"
+            ),
+            simd_isa=generator_isa,
         )
-    elif resolved_method in ("oblivious_hybrid", "oblivious_hybrid_blend"):
+    elif resolved_method in (
+        "oblivious_hybrid",
+        "oblivious_hybrid_blend",
+        "oblivious_hybrid_blend_regroup",
+    ):
+        hybrid_mode = "gather"
+        if resolved_method == "oblivious_hybrid_blend":
+            hybrid_mode = "blend"
+        elif resolved_method == "oblivious_hybrid_blend_regroup":
+            hybrid_mode = "blend_regroup"
         generator = ObliviousHybridGenerator(
             namespace=namespace,
             float_type=float_type,
             base_score=base_score,
             use_strict_lt=use_strict_lt,
             accum_double=accum_double,
-            feature_mode=(
-                "blend" if resolved_method == "oblivious_hybrid_blend" else "gather"
-            ),
+            supports_avx2=supports_avx2,
+            supports_avx512=supports_avx512,
+            feature_mode=hybrid_mode,
+            simd_isa=generator_isa,
         )
     elif resolved_method in ("soa_dedup", "soa_dedup_blend"):
         generator = SoaDedupGenerator(
@@ -440,6 +512,7 @@ def build_so(
     compiler: str | Path = "g++",
     std: str | None = None,
     accum_double: bool = False,
+    target_isa: str = "auto",
 ) -> Path:
     """Build shared library (.so) from trained tree model with C API.
 
@@ -457,7 +530,10 @@ def build_so(
         save_path: Output .so file path (default: "model.so")
         method: Implementation method. Default: "auto" (auto-select optimal).
                 Supported: "auto", "soa", "branch_free", "if_else",
-                "oblivious_scalar", "oblivious_simd", "oblivious_hybrid"
+                "oblivious_scalar", "oblivious_simd", "oblivious_hybrid",
+                "oblivious_hybrid_blend", "oblivious_simd_blend_regroup",
+                "oblivious_hybrid_blend_regroup", "soa_dedup",
+                "soa_dedup_blend"
         float_type: "float" or "double" (default: "float")
         extra_flags: Additional compiler flags (optional)
         compiler: Path to g++ executable (default: "g++")
@@ -465,6 +541,10 @@ def build_so(
              Auto-detect highest supported if None.
         accum_double: Accumulate leaf values in double internally; the C ABI
              still returns float_type (single final rounding).
+        target_isa: Target CPU instruction-set budget ("auto", "avx2",
+             "avx512", or "scalar"). Auto detects AVX2 from /proc/cpuinfo
+             (8-lane generator; avx512 is explicit opt-in) and generates +
+             compiles the matching LUT path.
 
     Returns:
         Path to the generated .so file
@@ -492,26 +572,25 @@ def build_so(
     _validate_model(model)
     _validate_method(method)
     _validate_float_type(float_type)
+    resolved_isa = resolve_target_isa(target_isa)
+    supports_avx2 = resolved_isa != "scalar"
+    supports_avx512 = resolved_isa == "avx512"
 
     # Resolve auto after validating explicit inputs.
     resolved_method: str = method
     if resolved_method == "auto":
-        resolved_method = select_method(model, float_type=float_type)
-        logger.info(f"Auto-selected method for build_so: {resolved_method}")
-    if (
-        resolved_method
-        in (
-            "oblivious_simd",
-            "soa_dedup",
-            "soa_dedup_blend",
+        resolved_method = select_method(
+            model,
+            float_type=float_type,
+            supports_avx2=supports_avx2,
+            supports_avx512=supports_avx512,
         )
-        and float_type != "float"
-    ):
-        raise ValueError(
-            f"method='{resolved_method}' requires float_type='float' "
-            "(AVX2 uses 32-bit float lanes); use 'oblivious_scalar', 'soa' or 'auto'"
+        logger.info(
+            "Auto-selected method for build_so: {} (target_isa={})",
+            resolved_method,
+            resolved_isa,
         )
-
+    _validate_method_target_isa(resolved_method, resolved_isa, float_type)
     supported_for_so = (
         "soa",
         "branch_free",
@@ -520,6 +599,8 @@ def build_so(
         "oblivious_simd",
         "oblivious_hybrid",
         "oblivious_hybrid_blend",
+        "oblivious_simd_blend_regroup",
+        "oblivious_hybrid_blend_regroup",
         "soa_dedup",
         "soa_dedup_blend",
     )
@@ -554,6 +635,7 @@ def build_so(
             float_type=float_type,
             method=resolved_method,  # type: ignore[arg-type]
             accum_double=accum_double,
+            target_isa=resolved_isa,
         )
 
         wrapper_code = _generate_wrapper_cpp(float_type, n_features)
@@ -563,7 +645,9 @@ def build_so(
         # Try compile flag candidates from best to most portable
         static_supported = _check_static_libstdcpp(compiler, save_path.parent.resolve())
         flag_candidates = _get_compile_flag_candidates(
-            resolved_method, static_supported=static_supported
+            resolved_method,
+            static_supported=static_supported,
+            simd_isa=resolved_isa,
         )
         if extra_flags:
             flag_candidates = [c + extra_flags for c in flag_candidates]
@@ -661,7 +745,7 @@ def _check_static_libstdcpp(compiler: str, tmp_dir: Path | None = None) -> bool:
 
 
 def _get_compile_flag_candidates(
-    method: str, static_supported: bool = True
+    method: str, static_supported: bool = True, simd_isa: str = "avx2"
 ) -> list[list[str]]:
     """Return ordered list of compile flag candidates, from best to most portable.
 
@@ -672,9 +756,12 @@ def _get_compile_flag_candidates(
         method: Implementation method name.
         static_supported: Whether -static-libstdc++ -static-libgcc are available.
                           If False, omits static linking flags.
+        simd_isa: Resolved target ISA ("avx2", "avx512", or "scalar"). AVX-512
+            candidates add -mavx512f -mavx512vl so generated 16-lane intrinsics
+            compile; AVX2 code also benefits from EVEX blend lowering.
 
     Order:
-        1. -march=native + AVX2 (best performance, current CPU only)
+        1. -march=native + matching ISA (best performance, current CPU only)
         2. -march=x86-64-v3 (AVX2, portable to modern x86-64)
         3. -msse4.2 (portable to virtually all x86-64 since ~2008)
         4. Plain -O3/-Os (maximum compatibility, any x86-64)
@@ -683,16 +770,41 @@ def _get_compile_flag_candidates(
         base = ["-fPIC", "-shared", "-static-libstdc++", "-static-libgcc"]
     else:
         base = ["-fPIC", "-shared"]
+    if simd_isa == "avx512":
+        isa_flags = ["-mavx512f", "-mavx512vl"]
+    elif simd_isa == "scalar":
+        isa_flags = []
+    else:
+        isa_flags = ["-mavx2"]
 
     if method in ("soa", "soa_dedup", "soa_dedup_blend"):
         # SOA method benefits from -Ofast for SIMD optimization
-        opt_levels = [
-            ["-Ofast", "-march=native", "-mavx2", "-fno-omit-frame-pointer"],
-            ["-O3", "-march=native", "-mavx2", "-fno-omit-frame-pointer"],
-            ["-O3", "-march=x86-64-v3", "-fno-omit-frame-pointer"],
-            ["-O3", "-msse4.2", "-fno-omit-frame-pointer"],
-            ["-O3", "-fno-omit-frame-pointer"],
-        ]
+        if simd_isa == "avx512":
+            opt_levels = [
+                [
+                    "-Ofast",
+                    "-march=native",
+                    *isa_flags,
+                    "-fno-omit-frame-pointer",
+                ],
+                ["-Ofast", *isa_flags, "-fno-omit-frame-pointer"],
+                ["-O3", *isa_flags, "-fno-omit-frame-pointer"],
+            ]
+        elif simd_isa == "scalar":
+            opt_levels = [
+                ["-O3", "-march=native", "-fno-omit-frame-pointer"],
+                ["-O3", "-march=x86-64-v3", "-fno-omit-frame-pointer"],
+                ["-O3", "-msse4.2", "-fno-omit-frame-pointer"],
+                ["-O3", "-fno-omit-frame-pointer"],
+            ]
+        else:
+            opt_levels = [
+                ["-Ofast", "-march=native", "-mavx2", "-fno-omit-frame-pointer"],
+                ["-O3", "-march=native", "-mavx2", "-fno-omit-frame-pointer"],
+                ["-O3", "-march=x86-64-v3", "-fno-omit-frame-pointer"],
+                ["-O3", "-msse4.2", "-fno-omit-frame-pointer"],
+                ["-O3", "-fno-omit-frame-pointer"],
+            ]
     elif method == "branch_free":
         opt_levels = [
             ["-Os", "-march=native", "-fno-omit-frame-pointer"],
@@ -700,14 +812,33 @@ def _get_compile_flag_candidates(
             ["-Os", "-msse4.2", "-fno-omit-frame-pointer"],
             ["-Os", "-fno-omit-frame-pointer"],
         ]
-    elif method in ("oblivious_simd", "oblivious_hybrid", "oblivious_hybrid_blend"):
-        opt_levels = [
-            ["-O3", "-march=native", "-mavx2"],
-            ["-O3", "-march=x86-64-v3"],
-            ["-O3", "-march=native"],
-            ["-O3", "-msse4.2"],
-            ["-O3"],
-        ]
+    elif method in (
+        "oblivious_simd",
+        "oblivious_hybrid",
+        "oblivious_hybrid_blend",
+        "oblivious_simd_blend_regroup",
+        "oblivious_hybrid_blend_regroup",
+    ):
+        if simd_isa == "avx512":
+            opt_levels = [
+                ["-O3", "-march=native", *isa_flags],
+                ["-O3", *isa_flags],
+            ]
+        elif simd_isa == "scalar":
+            opt_levels = [
+                ["-O3", "-march=native"],
+                ["-O3", "-march=x86-64-v3"],
+                ["-O3", "-msse4.2"],
+                ["-O3"],
+            ]
+        else:
+            opt_levels = [
+                ["-O3", "-march=native", "-mavx2"],
+                ["-O3", "-march=x86-64-v3"],
+                ["-O3", "-march=native"],
+                ["-O3", "-msse4.2"],
+                ["-O3"],
+            ]
     elif method == "oblivious_scalar":
         opt_levels = [
             ["-O3", "-march=native"],

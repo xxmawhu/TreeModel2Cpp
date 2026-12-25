@@ -26,6 +26,7 @@ import treemodel2cpp
 from treemodel2cpp.core.auto_plan import (
     detect_avx2,
     plan_auto_from_trees,
+    resolve_target_isa,
 )
 from treemodel2cpp.core.ds_tree import predict_original_scalar
 from treemodel2cpp.core.tree import TreeData
@@ -103,6 +104,7 @@ def _compile_and_check(
     namespace: str = "auto_test",
     float_type: str = "float",
     use_mavx2: bool = False,
+    use_avx512: bool = False,
     tolerance: float = 1e-4,
 ) -> None:
     n_samples, n_features = samples.shape
@@ -134,7 +136,9 @@ int main() {{
     )
     exe = tmp_path / "main"
     flags = ["-std=c++17", "-O2"]
-    if use_mavx2:
+    if use_avx512:
+        flags.extend(["-mavx512f", "-mavx512vl"])
+    elif use_mavx2:
         flags.append("-mavx2")
     flags.append(str(cpp))
     result = subprocess.run(
@@ -213,6 +217,19 @@ def test_plan_soa_guardrails_and_fallback() -> None:
     )
     assert deep.method == "branch_free"
 
+    scalar_plan = plan_auto_from_trees(
+        [complete], memory_budget_bytes=256 * 1024, supports_avx2=False
+    )
+    assert scalar_plan.method == "branch_free"
+
+    double_plan = plan_auto_from_trees(
+        [complete],
+        float_type="double",
+        memory_budget_bytes=256 * 1024,
+        supports_avx2=True,
+    )
+    assert double_plan.method == "branch_free"
+
 
 def test_plan_mixed_k_all_lut_uses_hybrid_without_padding() -> None:
     from treemodel2cpp.core.auto_bench import feasible_candidates
@@ -230,7 +247,9 @@ def test_plan_mixed_k_all_lut_uses_hybrid_without_padding() -> None:
     assert "per-k LUT groups" in plan.reason
     candidates = feasible_candidates(plan)
     assert "oblivious_hybrid" in candidates
+    assert "oblivious_hybrid_blend_regroup" in candidates
     assert "oblivious_simd" not in candidates
+    assert "oblivious_simd_blend_regroup" not in candidates
 
     # With a large enough budget, uniform-k forests still use SIMD.
     uniform = plan_auto_from_trees(
@@ -242,6 +261,71 @@ def test_plan_mixed_k_all_lut_uses_hybrid_without_padding() -> None:
     assert uniform.padded_simd_lut_bytes == uniform.lut_memory_bytes
 
 
+def test_plan_target_isa_parameterization(monkeypatch: pytest.MonkeyPatch) -> None:
+    trees = [_chain_tree(i, 4) for i in range(16)]
+    avx2_plan = plan_auto_from_trees(
+        trees,
+        memory_budget_bytes=256 * 1024,
+        supports_avx2=True,
+        supports_avx512=False,
+    )
+    assert avx2_plan.simd_enabled
+    assert avx2_plan.simd_isa == "avx2"
+    assert not avx2_plan.supports_avx512
+
+    avx512_plan = plan_auto_from_trees(
+        trees,
+        memory_budget_bytes=256 * 1024,
+        supports_avx2=True,
+        supports_avx512=True,
+    )
+    assert avx512_plan.simd_enabled
+    assert avx512_plan.simd_isa == "avx512"
+    assert avx512_plan.supports_avx512
+    assert avx512_plan.method == "oblivious_simd"
+
+    scalar_plan = plan_auto_from_trees(
+        trees,
+        memory_budget_bytes=256 * 1024,
+        supports_avx2=False,
+        supports_avx512=False,
+    )
+    assert not scalar_plan.simd_enabled
+    assert scalar_plan.method == "oblivious_scalar"
+
+    with pytest.raises(ValueError, match="incompatible"):
+        plan_auto_from_trees(
+            trees,
+            supports_avx2=False,
+            supports_avx512=True,
+        )
+
+    assert resolve_target_isa("auto") in ("avx2", "scalar")
+    assert resolve_target_isa("avx2") == "avx2"
+    assert resolve_target_isa("avx512") == "avx512"
+    assert resolve_target_isa("scalar") == "scalar"
+    with pytest.raises(ValueError, match="Invalid target_isa"):
+        resolve_target_isa("sse2")
+
+    # Auto uses 8-lane AVX2 even when AVX-512 is present: Ice Lake
+    # measurements show 16-lane is slower for every tested model.
+    from treemodel2cpp.core import auto_plan as auto_plan_mod
+
+    monkeypatch.setattr(auto_plan_mod, "detect_avx2", lambda: True)
+    monkeypatch.setattr(auto_plan_mod, "detect_avx512", lambda: True)
+    assert resolve_target_isa("auto") == "avx2"
+    auto_plan = plan_auto_from_trees(trees, memory_budget_bytes=256 * 1024)
+    assert auto_plan.simd_isa == "avx2"
+    assert not auto_plan.supports_avx512
+    explicit_512 = plan_auto_from_trees(
+        trees,
+        memory_budget_bytes=256 * 1024,
+        supports_avx512=True,
+    )
+    assert explicit_512.simd_isa == "avx512"
+    assert explicit_512.supports_avx512
+
+
 def test_plan_padded_simd_candidate_when_within_budget() -> None:
     from treemodel2cpp.core.auto_bench import feasible_candidates
 
@@ -250,7 +334,9 @@ def test_plan_padded_simd_candidate_when_within_budget() -> None:
     assert plan.padded_simd_lut_bytes == 2 * (1 << 3) * 4
     candidates = feasible_candidates(plan)
     assert "oblivious_simd" in candidates
+    assert "oblivious_simd_blend_regroup" in candidates
     assert "oblivious_hybrid" in candidates
+    assert "oblivious_hybrid_blend_regroup" in candidates
 
 
 def test_hybrid_generator_prediction_consistency() -> None:
@@ -353,6 +439,8 @@ def test_auto_real_models_selection_and_consistency() -> None:
         "oblivious_scalar",
         "oblivious_hybrid",
         "oblivious_hybrid_blend",
+        "oblivious_simd_blend_regroup",
+        "oblivious_hybrid_blend_regroup",
     }
     assert plan.method in feasible
     expected = model.predict(samples, prediction_type="RawFormulaVal")
@@ -374,6 +462,7 @@ def test_auto_real_models_selection_and_consistency() -> None:
             np.asarray(expected, dtype=np.float32),
             namespace="auto_test",
             use_mavx2=plan.supports_avx2,
+            use_avx512=plan.supports_avx512,
         )
 
 
@@ -414,6 +503,7 @@ def test_auto_lightgbm_hybrid_real_model() -> None:
         "branch_free",
         "oblivious_hybrid",
         "oblivious_hybrid_blend",
+        "oblivious_hybrid_blend_regroup",
     )
 
     expected = model.predict(samples, raw_score=True)
@@ -433,6 +523,7 @@ def test_auto_lightgbm_hybrid_real_model() -> None:
             np.asarray(expected, dtype=np.float32),
             namespace="auto_test",
             use_mavx2=detect_avx2(),
+            use_avx512=plan.supports_avx512,
         )
 
 
@@ -476,6 +567,8 @@ def test_auto_xgboost_base_score_path() -> None:
         "oblivious_scalar",
         "oblivious_hybrid",
         "oblivious_hybrid_blend",
+        "oblivious_simd_blend_regroup",
+        "oblivious_hybrid_blend_regroup",
     )
     samples = rng.normal(size=(20, 10)).astype(np.float32)
     expected = model.predict(xgb.DMatrix(samples), output_margin=True)
@@ -496,6 +589,7 @@ def test_auto_xgboost_base_score_path() -> None:
             np.asarray(expected, dtype=np.float32),
             namespace="auto_test",
             use_mavx2=plan.supports_avx2,
+            use_avx512=plan.supports_avx512,
         )
 
 
@@ -634,6 +728,8 @@ def test_build_time_benchmark_is_cached_and_stable() -> None:
         "oblivious_scalar",
         "oblivious_hybrid",
         "oblivious_hybrid_blend",
+        "oblivious_simd_blend_regroup",
+        "oblivious_hybrid_blend_regroup",
     )
 
 

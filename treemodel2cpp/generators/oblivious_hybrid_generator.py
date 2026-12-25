@@ -15,7 +15,8 @@ DESIGN RATIONALE:
     - CPPGenerator(method="branch_free") for the remaining trees.
     A thin wrapper adds base_score once and sums all sub-namespace predicts.
     Sub-generators are constructed with base_score=0.0 to avoid double
-    counting.
+    counting.  ``feature_mode="blend_regroup"`` forwards feature-affinity
+    regrouping to each per-k SIMD sub-namespace.
 
 EVIDENCE:
     LightGBM breast_cancer 437 trees: k<=12 selects 310 trees (66,576 B) and
@@ -64,14 +65,22 @@ class ObliviousHybridGenerator(Generator):
         k_cap_max: int = 12,
         memory_budget_bytes: int | None = None,
         supports_avx2: bool | None = None,
+        supports_avx512: bool | None = None,
         accum_double: bool = False,
         feature_mode: str = "gather",
+        simd_isa: str = "avx2",
     ) -> None:
-        if feature_mode not in ("gather", "blend"):
+        if feature_mode not in ("gather", "blend", "blend_regroup"):
             raise ValueError(
-                f"Invalid feature_mode: '{feature_mode}'. Expected 'gather' or 'blend'"
+                f"Invalid feature_mode: '{feature_mode}'. "
+                "Expected 'gather', 'blend' or 'blend_regroup'"
+            )
+        if simd_isa not in ("avx2", "avx512"):
+            raise ValueError(
+                f"Invalid simd_isa: '{simd_isa}'. Expected 'avx2' or 'avx512'"
             )
         self.feature_mode = feature_mode
+        self.simd_isa = simd_isa
         self.namespace = namespace
         self.float_type = float_type
         self.base_score = base_score
@@ -79,7 +88,25 @@ class ObliviousHybridGenerator(Generator):
         self.max_k = max_k
         self.k_cap_max = k_cap_max
         self.memory_budget_bytes = memory_budget_bytes
+        if simd_isa == "avx512" and float_type != "float":
+            raise ValueError("simd_isa='avx512' requires float_type='float'")
+        if simd_isa == "avx512":
+            if supports_avx2 is False or supports_avx512 is False:
+                raise ValueError(
+                    "simd_isa='avx512' requires supports_avx2=True and "
+                    "supports_avx512=True"
+                )
+            if supports_avx512 is None:
+                supports_avx512 = True
+            if supports_avx2 is None:
+                supports_avx2 = True
+        elif supports_avx512 is True:
+            raise ValueError(
+                "simd_isa='avx2' conflicts with supports_avx512=True; "
+                "pass simd_isa='avx512' for 16-lane generation"
+            )
         self.supports_avx2 = supports_avx2
+        self.supports_avx512 = supports_avx512
         self.accum_double = accum_double
 
     def generate(self, trees: list[TreeData], output_path: Path) -> None:
@@ -107,6 +134,7 @@ class ObliviousHybridGenerator(Generator):
             float_type=self.float_type,
             memory_budget_bytes=self.memory_budget_bytes,
             supports_avx2=self.supports_avx2,
+            supports_avx512=self.supports_avx512,
             max_k=self.max_k,
             k_cap_max=self.k_cap_max,
         )
@@ -148,6 +176,7 @@ class ObliviousHybridGenerator(Generator):
                         use_strict_lt=self.use_strict_lt,
                         accum_double=self.accum_double,
                         feature_mode=self.feature_mode,
+                        simd_isa=self.simd_isa,
                     )
                 )
             else:

@@ -50,7 +50,9 @@ from .core.auto_plan import (
     AutoPlan,
     default_memory_budget_bytes,
     detect_avx2,
+    detect_avx512,
     plan_auto_from_trees,
+    resolve_target_isa,
 )
 from .core.model_utils import ModelType
 from .core.parser import ModelParser
@@ -91,12 +93,30 @@ def get_model_stats(model: Any) -> tuple[int, int]:
     return max_depth, n_trees
 
 
+def _apply_target_isa(
+    target_isa: str | None,
+    supports_avx2: bool | None,
+    supports_avx512: bool | None,
+) -> tuple[bool | None, bool | None]:
+    """Translate a high-level ``target_isa`` into support booleans."""
+    if target_isa is None:
+        return supports_avx2, supports_avx512
+    if supports_avx2 is not None or supports_avx512 is not None:
+        raise ValueError(
+            "target_isa cannot be combined with supports_avx2/"
+            "supports_avx512; pass either the ISA name or explicit flags"
+        )
+    resolved = resolve_target_isa(target_isa)
+    return resolved != "scalar", resolved == "avx512"
+
+
 def _resolve_auto_plan(
     model: Any,
     *,
     float_type: str,
     memory_budget_bytes: int | None,
     supports_avx2: bool | None,
+    supports_avx512: bool | None,
     measure: bool,
 ) -> AutoPlan:
     parser = ModelParser()
@@ -108,6 +128,7 @@ def _resolve_auto_plan(
         float_type=float_type,
         memory_budget_bytes=memory_budget_bytes,
         supports_avx2=supports_avx2,
+        supports_avx512=supports_avx512,
     )
     if not measure:
         return plan
@@ -130,6 +151,8 @@ def _resolve_auto_plan(
         plan.estimated_soa_bytes,
         round(base_score, 9),
         use_strict_lt,
+        plan.supports_avx512,
+        plan.simd_isa,
     )
     method, timings = measure_auto_plan(
         plan,
@@ -156,6 +179,8 @@ def analyze_auto_selection(
     float_type: str = "float",
     memory_budget_bytes: int | None = None,
     supports_avx2: bool | None = None,
+    supports_avx512: bool | None = None,
+    target_isa: str | None = None,
     measure: bool = True,
 ) -> AutoPlan:
     """Return full auto-selection plan including k histogram and cumulative bytes.
@@ -170,15 +195,23 @@ def analyze_auto_selection(
         float_type: "float" or "double"; double disables AVX2 SIMD LUT.
         memory_budget_bytes: Read-only/LUT byte budget; defaults to 256 KiB.
         supports_avx2: Override AVX2 detection when provided.
+        supports_avx512: Enable 16-lane AVX-512 generation and AVX-512
+            compile flags (explicit opt-in; auto leaves 16-lane off).
+        target_isa: Simple ISA budget ("auto", "avx2", "avx512", "scalar");
+            cannot be combined with supports_avx2/supports_avx512.
         measure: Run build-time microbenchmark among feasible candidates.
     """
     if model is None:
         raise TypeError("model cannot be None")
+    supports_avx2, supports_avx512 = _apply_target_isa(
+        target_isa, supports_avx2, supports_avx512
+    )
     return _resolve_auto_plan(
         model,
         float_type=float_type,
         memory_budget_bytes=memory_budget_bytes,
         supports_avx2=supports_avx2,
+        supports_avx512=supports_avx512,
         measure=measure,
     )
 
@@ -189,6 +222,8 @@ def select_method(
     float_type: str = "float",
     memory_budget_bytes: int | None = None,
     supports_avx2: bool | None = None,
+    supports_avx512: bool | None = None,
+    target_isa: str | None = None,
     measure: bool = True,
 ) -> str:
     """Select the optimal inference method for a given model.
@@ -209,8 +244,9 @@ def select_method(
     2. When more than one candidate exists and ``measure`` is True (default),
        compile each candidate header with the production generator and time
        it on the target machine (3 repetitions median), selecting the fastest.
-       Feasible candidates include oblivious_hybrid_blend (AVX2) and
-       soa_dedup/soa_dedup_blend when the dedup eligibility gate passes.
+       Feasible candidates include oblivious_hybrid_blend (AVX2),
+       oblivious_simd_blend_regroup / oblivious_hybrid_blend_regroup (AVX2)
+       and soa_dedup/soa_dedup_blend when the dedup eligibility gate passes.
     3. Otherwise branch_free.
 
     Args:
@@ -218,28 +254,37 @@ def select_method(
         float_type: "float" or "double"; double disables AVX2 SIMD LUT.
         memory_budget_bytes: Override memory budget for selection.
         supports_avx2: Override AVX2 detection (deterministic tests).
+        supports_avx512: Enable 16-lane AVX-512 generation (explicit opt-in).
+        target_isa: Simple ISA budget ("auto", "avx2", "avx512", "scalar");
+            cannot be combined with supports_avx2/supports_avx512.
         measure: Run build-time microbenchmark among feasible candidates.
 
     Returns:
         Method name string: "oblivious_simd", "oblivious_scalar",
-        "oblivious_hybrid", "oblivious_hybrid_blend", "soa", "soa_dedup",
-        "soa_dedup_blend", or "branch_free".
+        "oblivious_hybrid", "oblivious_hybrid_blend",
+        "oblivious_simd_blend_regroup", "oblivious_hybrid_blend_regroup",
+        "soa", "soa_dedup", "soa_dedup_blend", or "branch_free".
 
     Raises:
         TypeError: If model is None or unsupported type.
     """
     if model is None:
         raise TypeError("model cannot be None")
+    supports_avx2, supports_avx512 = _apply_target_isa(
+        target_isa, supports_avx2, supports_avx512
+    )
     plan = _resolve_auto_plan(
         model,
         float_type=float_type,
         memory_budget_bytes=memory_budget_bytes,
         supports_avx2=supports_avx2,
+        supports_avx512=supports_avx512,
         measure=measure,
     )
     logger.info(
         "Model stats: max_depth={}, n_trees={}, k_histogram={}, "
-        "fill_rate={:.6f}, lut_bytes={}, budget={}, avx2={}, simd={}",
+        "fill_rate={:.6f}, lut_bytes={}, budget={}, avx2={}, avx512={}, "
+        "simd={}, simd_isa={}",
         plan.max_depth,
         plan.n_trees,
         plan.k_histogram,
@@ -247,26 +292,39 @@ def select_method(
         plan.lut_memory_bytes,
         plan.memory_budget_bytes,
         plan.supports_avx2,
+        plan.supports_avx512,
         plan.simd_enabled,
+        plan.simd_isa,
     )
     logger.info("Selecting {}: {}", plan.method, plan.reason)
     return plan.method
 
 
-def get_compile_hints(method: str) -> list[str]:
+def get_compile_hints(method: str, *, simd_isa: str = "avx2") -> list[str]:
     """Get recommended compiler flags for a method.
 
     Args:
         method: Method name string.
+        simd_isa: Target vector ISA ("avx2" or "avx512").
 
     Returns:
         List of recommended compiler flags.
     """
     if method in ("soa", "soa_dedup", "soa_dedup_blend"):
+        if simd_isa == "avx512":
+            return ["-Ofast", "-march=native", "-mavx512f", "-mavx512vl"]
         return ["-Ofast", "-march=native", "-mavx2"]
     if method == "branch_free":
         return ["-Os", "-march=native"]
-    if method in ("oblivious_simd", "oblivious_hybrid", "oblivious_hybrid_blend"):
+    if method in (
+        "oblivious_simd",
+        "oblivious_hybrid",
+        "oblivious_hybrid_blend",
+        "oblivious_simd_blend_regroup",
+        "oblivious_hybrid_blend_regroup",
+    ):
+        if simd_isa == "avx512":
+            return ["-O3", "-march=native", "-mavx512f", "-mavx512vl"]
         return ["-O3", "-march=native", "-mavx2"]
     if method == "oblivious_scalar":
         return ["-O3", "-march=native"]
@@ -278,6 +336,7 @@ __all__ = [
     "analyze_auto_selection",
     "default_memory_budget_bytes",
     "detect_avx2",
+    "detect_avx512",
     "get_compile_hints",
     "get_model_stats",
     "plan_auto_from_trees",

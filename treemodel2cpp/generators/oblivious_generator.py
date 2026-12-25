@@ -148,8 +148,15 @@ class ObliviousGenerator(Generator):
         self._write_file(content, output_path)
         logger.info(f"Generated oblivious C++ header: {output_path}")
 
+    def _reorder_oblivious_trees(
+        self, obl_trees: list[ObliviousTreeData]
+    ) -> list[ObliviousTreeData]:
+        """Hook for subclasses that reorder converted trees before flattening."""
+        return obl_trees
+
     def _build_header(self, trees: list[TreeData]) -> str:
         obl_trees = convert_trees_to_oblivious(trees, max_k=self.max_k)
+        obl_trees = self._reorder_oblivious_trees(obl_trees)
         forest_data = flatten_oblivious_forest(obl_trees)
 
         lines: list[str] = []

@@ -87,6 +87,8 @@ class AutoPlan:
     symmetry_score: float = 0.0
     padded_simd_lut_bytes: int = 0
     estimated_dedup_bytes: int = 0
+    supports_avx512: bool = False
+    simd_isa: str = "avx2"
 
     def cumulative_lut_bytes(self, cap: int) -> tuple[int, int]:
         """Return (tree_count, bytes) for trees with 1 <= k <= cap."""
@@ -106,6 +108,65 @@ def _float_bytes(float_type: str) -> int:
     )
 
 
+SUPPORTED_TARGET_ISAS = ("auto", "avx2", "avx512", "scalar")
+
+
+def resolve_target_isa(target_isa: str) -> str:
+    """Resolve a target ISA configuration to a concrete ISA string.
+
+    ALGORITHM: Validate against ``auto``, ``avx2``, ``avx512`` and ``scalar``;
+      ``auto`` probes AVX2 from /proc/cpuinfo, else scalar.
+    RATIONALE: Public code-generation APIs take one simple ISA parameter and
+      map it to AVX2/AVX-512 support booleans and generator lane width.
+      ``auto`` resolves to AVX2 (8-lane) even on AVX-512 hosts because the
+      AWS Ice Lake benchmark showed the 16-lane generator slower than 8-lane
+      for every tested model (e.g. CatBoost blend_regroup 1.142 vs 0.988
+      ns/tree); ``-march=native`` still lets the compiler lower 256-bit blends
+      to EVEX ``vblendmps``.  ``avx512`` remains an explicit opt-in.
+    EDGE CASES: Non-string input raises TypeError; unknown names raise
+      ValueError with supported choices.
+
+    Args:
+        target_isa: Target ISA budget.
+
+    Returns:
+        Concrete ISA: "avx512", "avx2", or "scalar".
+    """
+    if target_isa is None:
+        raise TypeError(
+            f"target_isa cannot be None. Supported ISAs: {SUPPORTED_TARGET_ISAS}"
+        )
+    if not isinstance(target_isa, str):
+        raise TypeError(
+            f"target_isa must be a string, got {type(target_isa).__name__}. "
+            f"Supported ISAs: {SUPPORTED_TARGET_ISAS}"
+        )
+    if target_isa not in SUPPORTED_TARGET_ISAS:
+        raise ValueError(
+            f"Invalid target_isa: '{target_isa}'. "
+            f"Supported ISAs: {SUPPORTED_TARGET_ISAS}\n"
+            "  - 'auto': detect AVX2 from /proc/cpuinfo (8-lane AVX2 generator "
+            "with -march=native)\n"
+            "  - 'avx2': 8-lane AVX2 intrinsics (-mavx2)\n"
+            "  - 'avx512': 16-lane AVX-512F intrinsics "
+            "(-mavx512f -mavx512vl, explicit opt-in)\n"
+            "  - 'scalar': disable SIMD LUT paths"
+        )
+    if target_isa == "auto":
+        return "avx2" if detect_avx2() else "scalar"
+    return target_isa
+
+
+def _detect_cpu_flags(required: tuple[str, ...]) -> bool:
+    """Return True when /proc/cpuinfo lists every flag in ``required``."""
+    text = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore")
+    for line in text.splitlines():
+        if line.startswith("flags"):
+            flags = set(line.split(":", 1)[1].split())
+            return all(flag in flags for flag in required)
+    return False
+
+
 def detect_avx2() -> bool:
     """Detect AVX2 support from /proc/cpuinfo.
 
@@ -115,12 +176,25 @@ def detect_avx2() -> bool:
     Raises:
         OSError: If /proc/cpuinfo cannot be read (fail-closed on Linux).
     """
-    text = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore")
-    for line in text.splitlines():
-        if line.startswith("flags"):
-            flags = line.split(":", 1)[1].split()
-            return "avx2" in flags
-    return False
+    return _detect_cpu_flags(("avx2",))
+
+
+def detect_avx512() -> bool:
+    """Detect AVX-512F + AVX-512VL support from /proc/cpuinfo.
+
+    The 16-lane generator uses AVX-512F mask instructions and production
+    compile flags add ``-mavx512f -mavx512vl``; AVX2 blend compilation also
+    uses AVX-512VL for EVEX ``vblendmps`` lowering.  Requiring both flags
+    matches the actual ISA budget, so AVX-512F-only CPUs fall back to AVX2.
+
+    Returns:
+        True when the first processor flags list contains both ``avx512f``
+        and ``avx512vl``.
+
+    Raises:
+        OSError: If /proc/cpuinfo cannot be read (fail-closed on Linux).
+    """
+    return _detect_cpu_flags(("avx512f", "avx512vl"))
 
 
 def default_memory_budget_bytes() -> int:
@@ -248,6 +322,7 @@ def plan_auto_from_trees(
     float_type: str = "float",
     memory_budget_bytes: int | None = None,
     supports_avx2: bool | None = None,
+    supports_avx512: bool | None = None,
     max_k: int = MAX_OBLIVIOUS_K,
     k_cap_max: int = DEFAULT_K_CAP,
     soa_max_depth: int = DEFAULT_SOA_MAX_DEPTH,
@@ -260,13 +335,15 @@ def plan_auto_from_trees(
     set within budget, then apply SoA guardrails or branch_free fallback.
     RATIONALE: Budget and cap are explicit constants; selection is reproducible.
     EDGE CASES: No trees raises ValueError; k=0 or k>max_k trees are traversal
-    candidates; float_type != float disables AVX2 SIMD LUT.
+    candidates; float_type != float disables SIMD LUT.
 
     Args:
         trees: Parsed TreeData list.
         float_type: "float" or "double".
         memory_budget_bytes: Override budget in bytes.
         supports_avx2: Override AVX2 detection for deterministic tests.
+        supports_avx512: Enable 16-lane AVX-512 generation (explicit opt-in;
+            auto leaves 16-lane off because 8-lane measured faster on Ice Lake).
         max_k: Maximum k eligible for LUT conversion.
         k_cap_max: Starting per-tree LUT depth cap.
         soa_max_depth: SoA depth limit.
@@ -276,7 +353,8 @@ def plan_auto_from_trees(
         AutoPlan with histogram, cumulative curve and chosen method.
 
     Raises:
-        ValueError: If trees is empty or float_type is invalid.
+        ValueError: If trees is empty, float_type is invalid, or AVX-512 is
+            enabled while AVX2 is explicitly disabled.
     """
     if not trees:
         raise ValueError("No trees found in model")
@@ -309,7 +387,18 @@ def plan_auto_from_trees(
         else memory_budget_bytes
     )
     avx2 = detect_avx2() if supports_avx2 is None else supports_avx2
+    # Auto never selects the 16-lane generator: AWS Ice Lake measurements show
+    # 8-lane AVX2 is faster for every tested model, while -march=native still
+    # enables EVEX lowering.  Explicit supports_avx512=True opts into 16-lane.
+    avx512 = False if supports_avx512 is None else supports_avx512
+    if avx512 and supports_avx2 is False:
+        raise ValueError(
+            "supports_avx512=True is incompatible with supports_avx2=False"
+        )
+    if avx512:
+        avx2 = True
     simd_enabled = avx2 and float_type == "float"
+    simd_isa = "avx512" if avx512 and float_type == "float" else "avx2"
 
     cap_limit = min(k_cap_max, max_k)
     k_cap = 0
@@ -349,7 +438,7 @@ def plan_auto_from_trees(
             reason = (
                 f"all {n_trees} trees k<= {k_cap} (uniform k={next(iter(selected_ks), 0)}), "
                 f"LUT {lut_bytes} B <= budget {budget} B, "
-                f"avx2={avx2}, simd={simd_enabled}"
+                f"avx2={avx2}, avx512={avx512}, simd={simd_enabled}"
             )
         elif not traversal_indices:
             # Mixing k values in one ObliviousSimdGenerator forest pads every
@@ -360,20 +449,24 @@ def plan_auto_from_trees(
                 f"all {n_trees} trees k<= {k_cap} but mixed k="
                 f"{sorted(selected_ks)}: per-k LUT groups without padding "
                 f"({lut_bytes} B <= budget {budget} B; padded SIMD would need "
-                f"{padded_simd_lut_bytes} B), avx2={avx2}, simd={simd_enabled}"
+                f"{padded_simd_lut_bytes} B), avx2={avx2}, "
+                f"avx512={avx512}, simd={simd_enabled}"
             )
         else:
             method = "oblivious_hybrid"
             reason = (
                 f"{len(lut_indices)} LUT trees k<= {k_cap} ({lut_bytes} B <= "
                 f"budget {budget} B), {len(traversal_indices)} traversal trees, "
-                f"avx2={avx2}, simd={simd_enabled}"
+                f"avx2={avx2}, avx512={avx512}, simd={simd_enabled}"
             )
     elif (
-        max_depth <= soa_max_depth
+        simd_enabled
+        and max_depth <= soa_max_depth
         and fill_rate >= soa_min_fill_rate
         and est_soa <= budget
     ):
+        # SoaNoPadGenerator emits AVX2 float intrinsics unconditionally, so
+        # SoA requires both AVX2 and float32 (same constraint as explicit soa).
         method = "soa"
         reason = (
             f"soa guardrails pass: depth {max_depth}<= {soa_max_depth}, "
@@ -411,6 +504,8 @@ def plan_auto_from_trees(
         symmetry_score=symmetry_score,
         padded_simd_lut_bytes=padded_simd_lut_bytes,
         estimated_dedup_bytes=est_dedup,
+        supports_avx512=avx512,
+        simd_isa=simd_isa,
     )
 
 
@@ -420,6 +515,7 @@ def plan_auto_from_model(
     float_type: str = "float",
     memory_budget_bytes: int | None = None,
     supports_avx2: bool | None = None,
+    supports_avx512: bool | None = None,
     max_k: int = MAX_OBLIVIOUS_K,
     k_cap_max: int = DEFAULT_K_CAP,
     soa_max_depth: int = DEFAULT_SOA_MAX_DEPTH,
@@ -432,6 +528,7 @@ def plan_auto_from_model(
         float_type: "float" or "double".
         memory_budget_bytes: Override budget in bytes.
         supports_avx2: Override AVX2 detection.
+        supports_avx512: Enable 16-lane AVX-512 generation (explicit opt-in).
         max_k: Maximum k eligible for LUT conversion.
         k_cap_max: Starting per-tree LUT depth cap.
         soa_max_depth: SoA depth limit.
@@ -452,6 +549,7 @@ def plan_auto_from_model(
         float_type=float_type,
         memory_budget_bytes=memory_budget_bytes,
         supports_avx2=supports_avx2,
+        supports_avx512=supports_avx512,
         max_k=max_k,
         k_cap_max=k_cap_max,
         soa_max_depth=soa_max_depth,
@@ -466,8 +564,11 @@ __all__ = [
     "DEFAULT_SOA_MAX_DEPTH",
     "DEFAULT_SOA_MIN_FILL_RATE",
     "MAX_OBLIVIOUS_K",
+    "SUPPORTED_TARGET_ISAS",
     "default_memory_budget_bytes",
     "detect_avx2",
+    "detect_avx512",
     "plan_auto_from_model",
     "plan_auto_from_trees",
+    "resolve_target_isa",
 ]

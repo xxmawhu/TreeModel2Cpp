@@ -42,6 +42,7 @@ import treemodel2cpp  # noqa: E402
 from treemodel2cpp.types import MethodType  # noqa: E402
 from treemodel2cpp.core.ds_tree import tree_to_ds  # noqa: E402
 from treemodel2cpp.core.parser import ModelParser  # noqa: E402
+from treemodel2cpp.core.regroup import affinity_regroup  # noqa: E402
 from treemodel2cpp.core.tree import (  # noqa: E402
     ObliviousTreeData,
     TreeData,
@@ -114,28 +115,9 @@ def _c_hist(trees: list[ObliviousTreeData]) -> tuple[dict[int, int], int]:
 def _affinity_regroup(
     trees: list[ObliviousTreeData], k: int
 ) -> list[ObliviousTreeData]:
-    remaining = list(trees)
-    ordered: list[ObliviousTreeData] = []
-    while remaining:
-        first = remaining.pop(0)
-        group = [first]
-        used = [{first.feature_ids[d]} for d in range(k)]
-        while len(group) < 8 and remaining:
-            best_i = 0
-            best_score: int | None = None
-            for i, cand in enumerate(remaining):
-                score = sum(
-                    0 if cand.feature_ids[d] in used[d] else 1 for d in range(k)
-                )
-                if best_score is None or score < best_score:
-                    best_score = score
-                    best_i = i
-            cand = remaining.pop(best_i)
-            group.append(cand)
-            for d in range(k):
-                used[d].add(cand.feature_ids[d])
-        ordered.extend(group)
-    return ordered
+    """Experiment wrapper over the production affinity regroup helper."""
+    del k  # uniform-depth input; helper derives depth from feature_ids
+    return affinity_regroup(trees, lambda t: t.feature_ids)
 
 
 def run_e1_e2(model: object, name: str) -> dict[str, Any]:
@@ -222,7 +204,8 @@ def _measure_method(
         exe,
         np.empty((0, 0)),
         n_trees,
-        cpu=0,
+        0,
+        list(bv.FLAGS),
         accum_double=accum_double,
     )
     return rec
@@ -637,9 +620,11 @@ def _model_keys() -> dict[str, list[MethodType]]:
             "soa_dedup",
             "soa_dedup_blend",
             "oblivious_simd",
+            "oblivious_simd_blend_regroup",
             "oblivious_scalar",
             "oblivious_hybrid",
             "oblivious_hybrid_blend",
+            "oblivious_hybrid_blend_regroup",
         ],
         "xgboost": [
             "branch_free",
@@ -647,25 +632,30 @@ def _model_keys() -> dict[str, list[MethodType]]:
             "soa_dedup",
             "soa_dedup_blend",
             "oblivious_simd",
+            "oblivious_simd_blend_regroup",
             "oblivious_scalar",
             "oblivious_hybrid",
             "oblivious_hybrid_blend",
+            "oblivious_hybrid_blend_regroup",
         ],
         "lightgbm_31": [
             "branch_free",
             "oblivious_scalar",
             "oblivious_hybrid",
             "oblivious_hybrid_blend",
+            "oblivious_hybrid_blend_regroup",
         ],
         "lightgbm_63": [
             "branch_free",
             "oblivious_hybrid",
             "oblivious_hybrid_blend",
+            "oblivious_hybrid_blend_regroup",
         ],
         "lightgbm_127": [
             "branch_free",
             "oblivious_hybrid",
             "oblivious_hybrid_blend",
+            "oblivious_hybrid_blend_regroup",
         ],
     }
 
@@ -745,7 +735,7 @@ def main() -> int:
         logger.error("unknown models: {}", unknown)
         return 2
 
-    env = bv._read_env(0)  # noqa: SLF001
+    env = bv._read_env(0, list(bv.FLAGS))  # noqa: SLF001
     logger.info("experiment environment: {}", json.dumps(env, ensure_ascii=False))
     models = bv.build_models(names)
     OUT.mkdir(parents=True, exist_ok=True)

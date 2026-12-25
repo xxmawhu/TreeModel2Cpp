@@ -201,26 +201,162 @@ sudo -n bash -c 'echo -1 > /proc/sys/kernel/perf_event_paranoid; perf stat -e cy
 
 说明：上述 harness 与模型头文件来自阶段 1~5 的统一基准产物（`.var/comment_watchdog/`，运行时不入库）；其他机器需先用同一模型种子重新生成对应 header 与 harness，再按同样编译/计时口径运行。
 
+### 阶段 7：blend_regroup 生产化与特征亲和度普适性
+
+`e1_blend_regroup` 原先只存在于实验脚本：预广播特征后，同一 SIMD 组（AVX2 8 树 / AVX-512 16 树）在某层出现 `d` 个 distinct 特征就需要 `d-1` 条 blend；树的累加顺序可任意交换，因此在生成前按各层特征亲和度贪心重排同 lane 数个树，使同组尽量共享特征，减少 blend 指令数。阶段 7 将算法提取为生产模块 `treemodel2cpp/core/regroup.py`，并接入 `ObliviousSimdGenerator` / `ObliviousHybridGenerator` 的 `feature_mode="blend_regroup"`，同时新增正式方法与 auto 候选：
+
+- 显式方法：`oblivious_simd_blend_regroup`（`oblivious_simd` + blend + 重分组）与 `oblivious_hybrid_blend_regroup`（`oblivious_hybrid` + blend + 每个 k 组内重分组）。
+- auto 候选：LUT 条件满足且 SIMD 目标（AVX2/AVX-512）+ float32 时，`oblivious_simd_blend_regroup`（同 k 或 padded 字节在预算内）与 `oblivious_hybrid_blend_regroup` 进入候选，由目标机构建期微基准与既有候选比较后选择；重分组 group size 随 `lane_count`（8/16）。
+- 重排只改变 float32 求和顺序；单元测试覆盖同深度、混合深度、混合 k 与 CatBoost/XGBoost/LightGBM 真实模型，误差仍在 `max_abs_err <= 1e-4` 门限内。
+- 混合深度时按 `flatten_oblivious_forest` 的高位补位规则（重复首特征）构造亲和度 key，保证 SIMD 组与实际展平数据一致。
+
+普适性评估脚本 `tools/evaluate_blend_regroup.py` 在统一 breast_cancer 划分上统计每个 8 树组的各层 distinct 特征数（d 均值）与期望 blend 操作数（每组每层 `d-1` 之和；尾部不足 8 树的组不计），覆盖 CatBoost depth 4/6/8/10、XGBoost max_depth 4/6/8、LightGBM num_leaves 15/31/63/127 与合成 CatBoost depth=6、特征池 2~32：
+
+| 配置 | LUT 树 | d 均值(原→重分组) | blend 操作(原→重分组) | 降幅 |
+|------|--------|-------------------|-----------------------|------|
+| catboost_d4 | 500/500 | 4.19→2.29 | 792→319 | 59.7% |
+| catboost_d6 | 500/500 | 4.29→2.46 | 1224→542 | 55.7% |
+| catboost_d8 | 500/500 | 4.70→2.65 | 1761→785 | 55.4% |
+| catboost_d10 | 500/500 | 4.06→2.26 | 1898→783 | 58.7% |
+| xgboost_d4 | 500/500 | 5.60→2.41 | 428→131 | 69.4% |
+| xgboost_d6 | 500/500 | 5.85→2.69 | 461→161 | 65.1% |
+| xgboost_d8 | 500/500 | 5.85→2.69 | 461→161 | 65.1% |
+| lightgbm_nl15 | 322/452 | 6.49→2.40 | 236→60 | 74.6% |
+| lightgbm_nl31 | 310/437 | 6.40→2.27 | 216→51 | 76.4% |
+| lightgbm_nl63 | 310/437 | 6.40→2.27 | 216→51 | 76.4% |
+| lightgbm_nl127 | 310/437 | 6.40→2.27 | 216→51 | 76.4% |
+| synthetic_d6_pool2 | 500/500 | 1.99→1.13 | 367→49 | 86.6% |
+| synthetic_d6_pool4 | 500/500 | 3.63→2.08 | 980→400 | 59.2% |
+| synthetic_d6_pool8 | 500/500 | 5.29→3.06 | 1597→767 | 52.0% |
+| synthetic_d6_pool16 | 500/500 | 6.40→4.02 | 2008→1122 | 44.1% |
+| synthetic_d6_pool32 | 500/500 | 7.14→4.94 | 2283→1466 | 35.8% |
+
+判读：
+
+1. 算法收益来自树间特征重复，与特征池大小单调相关：池 2 时 blend 操作减少 86.6%，池 32 时仍减少 35.8%；真实 CatBoost/XGBoost/LightGBM 配置减少 55.4%~76.4%，说明该重分组不依赖 CatBoost 对称树或 30 特征特例。
+2. 收益只作用于 blend 特征供给路径：`d` 由各层 distinct 特征数决定，重分组不改变 LUT 大小，`.rodata` 只减少约数 KB 的代码常量，不降低 LUT 内存占用。
+3. 适用边界：需要 SIMD 目标（AVX2/AVX-512）+ float32；直接 `oblivious_simd_blend_regroup` 仍受跳过 padded 预算门禁约束（与 `oblivious_simd` 相同），混合 k 森林走 `oblivious_hybrid_blend_regroup`；标量 LUT、gather 路径与 `soa*` 不受益。非 SIMD 机器仍由 `auto` 选标量或遍历方法。
+4. 重排会改变浮点求和顺序，严格确定性逐位一致不保证；已验证 `max_abs_err` 在 2.79e-6~3.99e-6 量级，`n_gt_1e4=0`，需逐位一致的场景应选原顺序方法。
+
+#### 生产方法统一口径实测（本地 Zen3 clean）
+
+本地 AMD EPYC 7543（Zen3，g++ 13.3.0，`-O3 -march=native -mavx2 -fno-omit-frame-pointer`，taskset 绑核，3 次重复中位数）：
+
+| 模型 | 方法 | p50/p99 (ns/tree) | .rodata (B) | max_abs_err |
+|------|------|-------------------|-------------|-------------|
+| CatBoost 500 | branch_free | 8.356/14.466 | 36508 | 2.55e-06 |
+| CatBoost 500 | oblivious_simd | 3.166/3.366 | 151872 | 2.79e-06 |
+| CatBoost 500 | oblivious_hybrid_blend | 1.522/1.642 | 141920 | 2.79e-06 |
+| CatBoost 500 | soa_dedup_blend | 2.404/2.524 | 141968 | 9.95e-06 |
+| CatBoost 500 | oblivious_simd_blend_regroup | 1.122/1.262 | 138656 | 3.99e-06 |
+| CatBoost 500 | oblivious_hybrid_blend_regroup | 1.122/1.242 | 138656 | 3.99e-06 |
+| XGBoost 500 | branch_free | 0.882/1.002 | 6960 | 1.34e-05 |
+| XGBoost 500 | oblivious_hybrid | 1.282/1.462 | 128168 | 1.14e-05 |
+| XGBoost 500 | oblivious_hybrid_blend | 1.062/1.422 | 126296 | 1.14e-05 |
+| XGBoost 500 | oblivious_hybrid_blend_regroup | 1.282/1.764 | 125680 | 1.24e-05 |
+| XGBoost 500 | oblivious_simd_blend_regroup | 4.268/7.134 | 8197960 | 1.24e-05 |
+| LightGBM 31 | branch_free | 3.233/4.357 | 20536 | 5.17e-06 |
+| LightGBM 31 | oblivious_hybrid | 2.430/3.439 | 86192 | 2.29e-06 |
+| LightGBM 31 | oblivious_hybrid_blend | 2.316/3.002 | 85520 | 2.29e-06 |
+| LightGBM 31 | oblivious_hybrid_blend_regroup | 2.222/2.913 | 85280 | 2.29e-06 |
+| LightGBM 63 | oblivious_hybrid | 2.362/3.002 | 86224 | 2.70e-06 |
+| LightGBM 63 | oblivious_hybrid_blend_regroup | 3.439/4.838 | 85312 | 2.70e-06 |
+| LightGBM 127 | oblivious_hybrid | 3.622/6.030 | 86224 | 2.70e-06 |
+| LightGBM 127 | oblivious_hybrid_blend_regroup | 3.714/5.318 | 85312 | 2.70e-06 |
+
+以上每个方法 9 次独立重复，全部 `n_gt_1e4=0`。
+
+#### 生产方法 AWS Ice Lake 实测与跨 CPU 差异归因
+
+同一套生产方法（`.var/regroup_aws/`，每配置 3 次独立重复中位数，单位 ns/tree）：
+
+| 模型 | 方法 | ICE 编译 p50/p99 | AVX2 编译 p50/p99 | 原生 p50/p99 | 本地 Zen3 p50/p99 |
+|------|------|------------------|-------------------|--------------|-------------------|
+| CatBoost | oblivious_simd_blend_regroup | 1.048/1.114 | 1.362/1.418 | 0.990/1.056 | 1.122/1.262 |
+| CatBoost | oblivious_hybrid_blend_regroup | 1.050/1.114 | 1.364/1.420 | 0.988/1.056 | 1.122/1.242 |
+| CatBoost | oblivious_hybrid_blend | 1.334/1.346 | 1.876/1.904 | 1.258/1.280 | 1.522/1.642 |
+| CatBoost | oblivious_simd | 2.144/2.172 | 1.930/1.954 | 2.142/2.170 | 3.166/3.366 |
+| CatBoost | soa_dedup_blend | 2.208/2.242 | 2.508/2.524 | 2.212/2.250 | 2.404/2.524 |
+| XGBoost | branch_free | 0.930/0.994 | 0.940/1.004 | 0.954/1.006 | 0.882/1.002 |
+| XGBoost | oblivious_hybrid | 1.040/1.056 | 1.696/1.710 | 1.044/1.066 | 1.282/1.462 |
+| XGBoost | oblivious_hybrid_blend | 1.162/1.290 | 1.262/1.416 | 1.120/1.254 | 1.062/1.422 |
+| XGBoost | oblivious_hybrid_blend_regroup | 0.968/1.104 | 1.028/1.126 | 0.984/1.118 | 1.282/1.764 |
+| LightGBM 31 | oblivious_hybrid_blend_regroup | 3.348/4.810 | 3.389/4.902 | 3.474/5.142 | 2.222/2.913 |
+| LightGBM 31 | oblivious_hybrid | 3.439/4.851 | 3.929/5.481 | 3.474/5.055 | 2.430/3.439 |
+| LightGBM 63 | oblivious_hybrid_blend_regroup | 3.462/4.936 | 3.421/4.652 | 3.416/5.023 | 3.439/4.838 |
+| LightGBM 127 | oblivious_hybrid_blend_regroup | 3.412/4.584 | 3.426/4.961 | 3.419/5.014 | 3.714/5.318 |
+
+AWS 全部组合 `n_gt_1e4=0`，`max_abs_err` 与本地一致（2.29e-6~3.99e-6）。AWS SMT 开/关对照差异 <1%。
+
+跨 CPU 差异的核心原因（方向不一致，不能按绝对延迟跨机排名）：
+
+1. **微架构与执行宽度**：Ice Lake 支持 AVX-512 与更宽执行端口，Zen3 为 8 通道 AVX2 但单核频率/缓存层级不同（Zen3 每核 512 KiB L2、共享大 L3，AWS 2 vCPU 共享同一物理核 SMT）。不同方法对执行端口、L1i/L2 的敏感度不同，导致同一方法在两类 CPU 上快慢方向不一致：CatBoost `oblivious_simd` AWS 2.142 明显快于 Zen3 3.166，而 LightGBM 31 `oblivious_hybrid_blend_regroup` Zen3 2.222 明显快于 AWS 3.416。
+2. **编译器与编译目标**：本地 g++ 13.3.0 `-march=native -mavx2`；AWS 为交叉 g++ 13.3.0（`-march=icelake-server` 或 `-march=haswell -mavx2`）与原生 g++ 15.2.0 `-march=native`。`-mavx512vl` 可把 AVX2 源码的 `vblendvps` 降为 EVEX `vblendmps`，但并非所有方法都更快（`oblivious_simd` ICE 2.144 慢于 AVX2 编译 1.930，blend_regroup 则 ICE 1.048/1.050 快于 AVX2 1.362/1.364）。
+3. **运行环境**：本地为 128 核共享主机、schedutil、measured sibling busy fraction；AWS 为 2 vCPU 空闲实例、无 cpufreq 目录。本地 Zen3 clean 结果仍受同机负载与频率变化影响，AWS 结果受 SMT 与实例噪声影响，两边都只能用同机同口径相对比较。
+4. **模型与工作集**：XGBoost `branch_free` 代码仅 ~7 KiB 可驻 L1i，Zen3/AWS 都很快且差异小；LightGBM `oblivious_hybrid*` 代码 ~86 KiB 超过 L1i、受 L2 行为支配，跨机排序反转。
+5. **生成器实现**：阶段 7 前半生产生成器仍只发 AVX2 intrinsics，即使编译到 Ice Lake 也不会自动生成 16 通道 zmm 主循环；阶段 7 后半新增 `target_isa` 显式 AVX-512 16 通道生成器，见下节实测。
+
+方法普适性结论：**机制跨 CPU 成立**（预广播 blend 特征供给在两个 CPU 上均快于 gather；特征亲和度重分组相对 blend 的 blend 指令降幅由模型特征重复度决定，与 CPU 无关；CatBoost 上 regroup 在 Zen3 与 AWS 均进一步降低 p50），但**绝对延迟与候选排序依赖目标 CPU、编译器和运行环境**，因此生产默认 `auto` 必须在目标机器做构建期微基准，而不能写死全局最快方法。
+
+#### 目标 ISA 参数化 (`target_isa`) 与 AVX-512 16 通道实现
+
+`gen_header` / `build_so` / `select_method` / `analyze_auto_selection` 新增简洁参数 `target_isa`（`auto`/`avx2`/`avx512`/`scalar`）：
+
+- `auto` 读取 `/proc/cpuinfo`：有 AVX2 用 8 通道 `avx2`，否则 `scalar`；即使在 AVX-512 机器上也选 8 通道（Ice Lake 实测 16 通道全部模型更慢，见下节），`-march=native` 仍让编译器把 AVX2 源码的 blend 降为 EVEX 指令。
+- `avx2`：8 通道 `__m256` 生成器，编译 flags `-O3 -march=native -mavx2` 等。
+- `avx512`：显式 16 通道 `__m512` 生成器（仅 float32），gather 用 `_mm512_i32gather_ps`，blend 用编译期掩码 `_mm512_mask_blend_ps` + `_mm512_cmp_ps_mask` + `_mm512_mask_add_epi32`；编译 flags `-O3 -march=native -mavx512f -mavx512vl`。
+- `scalar`：`auto` 不选 SIMD LUT 方法；显式指定 SIMD 固定方法（`soa`、`oblivious_simd*`、`oblivious_hybrid_blend*`、`soa_dedup*`）抛 `ValueError`。
+- 显式 `supports_avx2`/`supports_avx512` 仍保留用于确定性测试，但不能与 `target_isa` 同时传入。
+
+#### AVX-512 16 通道 AWS Ice Lake 实测
+
+同一 AWS Xeon Platinum 8375C（Ice Lake）上用 `-march=native` 编译 8 通道与 16 通道两套生成器（每配置 3 次独立重复中位数，ns/tree；均 `n_gt_1e4=0`，最大绝对误差 2.29e-6~1.24e-5）：
+
+| 模型 | 方法 | 8 通道 p50/p99 | 16 通道 p50/p99 | 16/8 p50 |
+|------|------|----------------|-----------------|----------|
+| CatBoost | oblivious_simd | 2.144/2.174 | 2.172/2.206 | 1.01x |
+| CatBoost | oblivious_simd_blend_regroup | 0.984/1.050 | 1.138/1.200 | 1.16x |
+| CatBoost | oblivious_hybrid_blend_regroup | 0.992/1.058 | 1.142/1.204 | 1.15x |
+| XGBoost | oblivious_hybrid | 1.044/1.068 | 1.732/1.854 | 1.66x |
+| XGBoost | oblivious_hybrid_blend | 1.122/2.134 | 1.294/1.386 | 1.15x |
+| XGBoost | oblivious_hybrid_blend_regroup | 0.982/1.114 | 1.164/1.262 | 1.19x |
+| LightGBM 31 | oblivious_hybrid | 3.444/5.009 | 3.915/5.565 | 1.14x |
+| LightGBM 31 | oblivious_hybrid_blend | 3.483/5.092 | 3.613/5.229 | 1.04x |
+| LightGBM 31 | oblivious_hybrid_blend_regroup | 3.462/5.087 | 3.545/5.153 | 1.02x |
+| LightGBM 63 | oblivious_hybrid | 3.439/5.055 | 3.883/5.533 | 1.13x |
+| LightGBM 63 | oblivious_hybrid_blend | 3.485/5.055 | 3.652/5.309 | 1.05x |
+| LightGBM 63 | oblivious_hybrid_blend_regroup | 3.435/4.991 | 3.533/5.162 | 1.03x |
+| LightGBM 127 | oblivious_hybrid | 3.471/5.037 | 3.895/5.522 | 1.12x |
+| LightGBM 127 | oblivious_hybrid_blend | 3.515/5.201 | 3.728/5.336 | 1.06x |
+| LightGBM 127 | oblivious_hybrid_blend_regroup | 3.437/5.032 | 3.526/5.108 | 1.03x |
+
+判读：
+
+1. 16 通道 AVX-512 生成器在 Ice Lake 上数值正确（误差门限内、超限样本 0），但所有模型与方法的 p50 均慢于 8 通道 1.01x~1.66x。
+2. 差距主要来自生成器宽度而非编译目标：同一 `-march=native` 下 8 通道已由编译器降为 EVEX `vblendmps`（ymm 宽度），而 16 通道的 512-bit mask blend/gather 与更大树组未带来延迟收益；层间依赖链受限时加宽 lane 不缩短每层关键路径，16 树一组还可能增大该层 distinct 特征数。无 PMU（Nitro 不暴露 CPU PMU）故只能确认结果，不能定量拆分微架构原因。
+3. 因此 `target_isa="auto"` 固定选 8 通道（有 AVX2 时），16 通道保留为显式 `target_isa="avx512"` 供实验与特殊场景使用，不由 auto 自动启用。
+
 ## 当前 auto 选型逻辑
 
 1. 静态护栏计算 LUT k 直方图、累积字节、`padded_simd_lut_bytes`、SoA 填充率与深度、层去重统计（`d1_share`/`symmetry_score`/`estimated_dedup_bytes`）。
-2. 可行候选：`branch_free` 恒有；LUT 条件满足时加入 `oblivious_simd/scalar`（同 k 或 padded 字节在预算内）或 `oblivious_hybrid`（混合 k 不补齐），AVX2 时加 `oblivious_hybrid_blend`；SoA 护栏满足时加 `soa`；去重判据、深度、float32、AVX2、dedup 预算满足时加 `soa_dedup`/`soa_dedup_blend`。
+2. 可行候选：`branch_free` 恒有；LUT 条件满足时加入 `oblivious_simd/scalar`（同 k 或 padded 字节在预算内）或 `oblivious_hybrid`（混合 k 不补齐），AVX2 时加 `oblivious_hybrid_blend`/`oblivious_hybrid_blend_regroup`，同 k 或 padded 预算内再加 `oblivious_simd_blend_regroup`；SIMD 目标且 float32 且 SoA 护栏满足时加 `soa`；去重判据、深度、float32、AVX2、dedup 预算满足时加 `soa_dedup`/`soa_dedup_blend`。
 3. 默认 `measure=True` 时在目标机器上编译并计时每个候选，取最快方法；因此不同 CPU 上最终选型自动适配，不需要手工硬编码机器规则。
 
 ## 局限性与已知边界
 
 1. **硬件与并发干扰**：上述绝对延迟只在所列 CPU/绑核/兄弟核负载下成立。SMT 兄弟核繁忙会让 max 尾延迟放大一个数量级；性能对比必须固定 CPU、记录 governor 与兄弟核 busy fraction。
 2. **权限与硬件性能计数器限制**：本机 Zen3 `perf_event_paranoid=4` 且 `scaling_governor`、`smt/control` 不可写；AWS 目标机 root 可将 `perf_event_paranoid` 设为 `-1` 并实际开关 SMT（SMT 开/关 p50/p99 无显著差异，见阶段 6），但 Nitro 实例不暴露 CPU PMU 设备，`perf stat` 硬件事件仍报 `No supported events`，因此仍不能声称 L1/L2 miss/分支计数器结论。本地 performance 调频 (c) 与本地关闭 SMT (b) 仍缺权限，目标机无 cpufreq 目录。
-3. **AVX-512**：本机 Zen3 无 AVX-512；AWS Xeon Platinum 8375C（Ice Lake）已实测 AVX-512 指令可执行并完成现有 AVX2 产物的目标机验证（阶段 6），但现有生成器未实现显式 16 通道 AVX-512 路径；16 通道生成与收益验证仍待实现后在同一目标硬件复测。
+3. **AVX-512**：本机 Zen3 无 AVX-512；AWS Xeon Platinum 8375C（Ice Lake）已完成 16 通道生成器的数值与性能验证（误差门限内、`n_gt_1e4=0`），但 16 通道在全部测试模型上慢于 8 通道（1.01x~1.66x）；`auto` 因此选 8 通道，16 通道仅显式 `target_isa="avx512"` 启用。
 4. **方法适用边界**：
-   - `soa` / `soa_dedup` / `soa_dedup_blend` 仅 float32 + AVX2，且 `depth<=12`；LightGBM 非对称深树（depth 15）不满足 SoA 与去重条件。
+   - `soa` / `soa_dedup` / `soa_dedup_blend` 仅 float32 + SIMD 目标（AVX2 或显式 AVX-512），且 `depth<=12`；LightGBM 非对称深树（depth 15）不满足 SoA 与去重条件。
    - LightGBM compact 去重路径是标量 per-tree，无 SIMD feature supply，故 `soa_dedup_blend` 不可用。
-   - `oblivious_simd` 会把混合 k 森林补齐到 `2^max_k`，只能用同 k 或 padded 预算内；混合 k 森林应使用 `oblivious_hybrid`/`oblivious_hybrid_blend`。
+   - `oblivious_simd` 会把混合 k 森林补齐到 `2^max_k`，只能用同 k 或 padded 预算内；混合 k 森林应使用 `oblivious_hybrid`/`oblivious_hybrid_blend`/`oblivious_hybrid_blend_regroup`。
+   - `*_blend_regroup` 只在 SIMD 目标（AVX2 8 通道 / AVX-512 16 通道）+ float32 的 blend 特征供给路径重排树组，减少 blend 指令数，不减少 LUT 内存；标量、gather 与无 SIMD 环境无收益。
    - `soa_dedup` 的叶表按最大深度补齐，深度大或树多时内存上升；已用 `estimated_dedup_bytes` 做预算门禁，但估算与实际编译产物可能有<5% 偏差，最终以 `.rodata` 实测为准。
 5. **性能与精度 tradeoff**：float32 误差典型 1e-06~1.1e-05；需要严格双精度时用 `accum_double`（p50 约慢 5%~10%，误差可到 8.4e-08）。partial4、uint16/int16 量化、深度/尾部树截断等近似或折中方案均已实测证伪或淘汰，不作为默认路径。
 6. **旧文档数值**：`ADVANCED_METHODS.md`、`METHOD_BEST_SCENARIOS.md`、`treemodel2cpp_benchmark_summary.md` 中的旧延迟来自早期硬件/模型/编译口径，不能与新表混排。
 7. **多线程与批量**：单样本绑核场景下多线程普遍恶化 p99，不设默认、不新增多线程 API；跨样本 8 通道批量仅在批量 ≥16 时有约 4.6~5.7 倍吞吐收益，属于批量调用口径，不纳入单样本 `predict` 默认路径。
-8. **AVX-512 编译目标风险**：现有生成器为 AVX2 intrinsics，在 Ice Lake 上用 `-march=icelake-server` 编译不保证更快（`oblivious_simd` 实测慢约 11.0%，部分方法更快），发布前必须在目标机 benchmark，不能只凭 `-march=native` 假定最快。
+8. **AVX-512 编译目标风险**：AVX2 8 通道生成器在 Ice Lake 上用 `-march=icelake-server` 编译不保证更快（`oblivious_simd` 实测慢约 11.0%，blend_regroup 更快），16 通道生成器全部模型更慢；发布前必须在目标机 benchmark，不能只凭 `-march=native` 或 AVX-512 可用性假定最快。
 
 ## 批注有效性梳理与 CPU/环境依赖边界
 
@@ -267,12 +403,12 @@ sudo -n bash -c 'echo -1 > /proc/sys/kernel/perf_event_paranoid; perf stat -e cy
 | SMT 与兄弟核负载 | SMT 开关、兄弟核忙闲与系统负载 | 本机 E5 空闲物理核使 p99 16.93 降至 3.79、max 877.57 降至 77.55；AWS SMT 开关 oblivious_simd 为 2.14/2.17 对 2.14/2.18 | E5 兄弟核归因仅限本机高负载；AWS 空闲单核 SMT 开关差异在 2% 以内 |
 | 频率调节与调度 | scaling_governor 与 cgroup CPU 配额 | 本机 schedutil 不可写；AWS 无 cpufreq 目录；S7 cgroup 配额 100000 | performance 调频仍阻塞，多线程 p99 不外推 |
 | 硬件性能计数器 | CPU PMU 与 perf_event_paranoid | 本机参数为 4；AWS root 设为 -1 后仍报 No supported events | 无 IPC、缓存与分支缺失结论，仅用纯计时与工作集解释 |
-| 指令集与生成器实现 | AVX2 与 AVX-512 可用性 | Zen3 无 AVX-512；AWS Ice Lake 探测 zmm 误差 0；现有生成器主循环无 zmm，仅一个产物有 2 行掩码指令 | SIMD 方法需 AVX2；16 通道 AVX-512 需实现生成器后复测 |
+| 指令集与生成器实现 | AVX2 与 AVX-512 可用性 | Zen3 无 AVX-512；AWS Ice Lake 16 通道生成器误差超限样本 0，但 p50 比 8 通道慢 1.01x~1.66x；自动选型默认 8 通道 | SIMD 方法需 AVX2；16 通道显式 opt-in，不由 auto 启用 |
 | 多线程尾延迟 | 绑核、调度、cgroup 与 SMT | S7 绑核组 p99 全部恶化；不绑核仅两档达 1.5 倍；逐样本最大差为 0 | 不设默认、不新增接口；p99 数值仅本机口径 |
 | 自动选型结果 | 目标机构建期微基准 | 真实模型最大遗憾 1.006；XGBoost 由静态 oblivious_simd 改为 branch_free | 选中方法随目标机变化，不写死全局默认 |
 | 批量吞吐幅度 | 跨样本实现与 CPU | depth 6/10 批量不小于 16 时快 4.6~5.7 倍；仅本机 1000 树合成模型 | 批量幅度不作跨机保证，单样本口径不变 |
 
-依赖硬件或权限的项目保持阻塞：16 通道 AVX-512 生成器待实现，perf 硬件计数器需物理机（bare-metal）或 PMU 实例，performance 调频需 cpufreq 写权限，本机关闭 SMT 需 root 权限。
+依赖硬件或权限的项目保持阻塞：perf 硬件计数器需物理机（bare-metal）或 PMU 实例（Nitro 无 CPU PMU），16 通道更慢的微架构定量拆分因此无法验证；performance 调频需 cpufreq 写权限，本机关闭 SMT 需 root 权限。
 
 ### 可跨环境重复的可靠结论
 

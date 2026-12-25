@@ -11,6 +11,8 @@ MethodType = Literal[
     "oblivious_simd",
     "oblivious_hybrid",
     "oblivious_hybrid_blend",
+    "oblivious_simd_blend_regroup",
+    "oblivious_hybrid_blend_regroup",
     "soa_dedup",
     "soa_dedup_blend",
 ]
