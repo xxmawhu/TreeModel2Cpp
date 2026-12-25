@@ -33,7 +33,7 @@ treemodel2cpp 通过少量参数控制代码生成。`method` 决定生成哪种
 
 `auto` 在 Ice Lake 等 AVX-512 CPU 上仍选择 8 通道（`-march=native` 会把 256-bit blend 降为 EVEX `vblendmps`），原因见 `OPTIMIZATION_HISTORY_AND_LIMITS.md` 的 AWS Ice Lake 16 通道实测：16 通道在全部测试模型上慢于 8 通道。需要 16 通道时必须显式 `target_isa="avx512"`。`avx512` 仅支持 `float_type="float"`；`double` 会走标量/遍历路径。
 
-### 3. `float_type`、`accum_double` 与 `group_size`
+### 3. `float_type`、`accum_double`、`group_size` 与 `merge_identical`
 
 | 参数 | 取值 | 对应生成行为 |
 |------|------|--------------|
@@ -44,6 +44,8 @@ treemodel2cpp 通过少量参数控制代码生成。`method` 决定生成哪种
 | `group_size` | `None`（默认） | `branch_free`/`if_else` 自动决定每函数树数 |
 | `group_size` | `0` | 不分组（每棵树独立函数） |
 | `group_size` | 正整数 | 每函数组合指定数量树（常用 5~50） |
+| `merge_identical` | `True`（默认） | oblivious 生成器（scalar/SIMD/hybrid/blend/regroup）合并各层特征索引与格式化阈值完全相同的树，叶值表逐项相加（double 累加后按 `float_type` 格式化）；只改变 float32 求和顺序。CatBoost 500 树 depth=6 实测 500→281 树（省 43.8%），p50 1.002→0.722、p99 1.122→0.882、569 样本 max 2.179e-6、`n_gt_1e4=0`，指令 2,447→1,964、只读字节 138,688→80,740 |
+| `merge_identical` | `False` | 保留原始树数与生成顺序，适用于需要逐位一致或核对逐树生成代码的场景；`soa`/`soa_dedup` 等非 oblivious 路径不受该参数影响 |
 
 ### 4. 参数组合约束
 
@@ -52,7 +54,7 @@ treemodel2cpp 通过少量参数控制代码生成。`method` 决定生成哪种
 - `cross_sample_simd` 不支持 `accum_double=True` 与 `cstyle=True`；`build_so` 生成 `.so` 时同时导出 `predict` 与 `predict_batch_cols`，批量特征为列主序 `cols[f*stride + start + s]`，尾样本走标量循环。
 - `oblivious_simd*` 要求全部树同 k，或 padded LUT 字节在预算内；混合 k 请使用 `oblivious_hybrid*`。
 - `oblivious_hybrid*` 与 `soa_dedup*` 的 LUT/内存预算、深度、去重护栏由 `auto` 静态判定；显式方法需自行确认模型满足条件。
-- `blend_regroup` 方法只改变 float32 求和顺序，不保证逐位一致；需要逐位一致时使用非 regroup 方法。
+- `blend_regroup` 方法只改变 float32 求和顺序，不保证逐位一致；需要逐位一致时使用非 regroup 方法或 `merge_identical=False`。
 - float32 + SIMD 且 `accum_double=False` 时，SIMD LUT 生成路径（`oblivious_simd*`、`oblivious_hybrid*` 的 SIMD/blend/regroup 变体）与 `soa` 路径用向量寄存器做叶值累加：每树组一次 `i32gather` 取 8/16 lane 叶值、`addps` 累加到向量累加器、末尾一次水平求和；`accum_double=True` 或 `float_type="double"` 仍走标量累加。深度 6 CatBoost 实测 p50：`oblivious_simd_blend_regroup` 由 1.122 降至 1.002 ns/tree、最大绝对误差 1.353e-6；`soa` 三模型 p50 降 4.4%~8.3%（如 XGBoost 5.148→4.848），569 样本最大绝对误差 XGBoost 7.63e-5；全部 `n_gt_1e4=0`。
 - 命令行等价参数：`python3 model2so.py --modelpath MODEL --savepath OUT.so --method METHOD --target_isa ISA --float_type TYPE`。
 

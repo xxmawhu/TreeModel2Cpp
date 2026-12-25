@@ -418,7 +418,11 @@ ymm16 未快于 ymm8（CatBoost 0.998 vs 0.986），三种宽度基本持平；1
 - `soa` 路径向量叶累加已产品化（float32 且 `accum_double=False`，`SoaNoPadGenerator`）：每 8 树组一次 `_mm256_i32gather_ps` + `_mm256_add_ps` 累加到向量累加器、末尾一次水平求和，尾部不足 8 树走标量；`accum_double=True` 与 `float_type="double"` 保持标量。Zen3 3 次独立脚本重复中位数：XGBoost 5.148/6.712→4.848/5.510（-5.8%，误差 1.91e-6→7.25e-5）、LightGBM 5.330/6.712→4.890/5.930（-8.3%，误差 7.80e-5→1.62e-5）、CatBoost 5.030/5.370→4.808/5.090（-4.4%，误差 9.95e-6→1.79e-6），全部 `n_gt_1e4=0`；569 样本最大误差 XGBoost 7.63e-5、LightGBM 1.72e-5、CatBoost 1.24e-5。对象总指令 XGBoost 811→798、LightGBM 826→813、CatBoost 811→798，但非向量指令未下降（477→480、491→493、480→482，尾部标量循环新增 `cltq` 14 条），`vaddss` 12→0、`addps` 0→2。
 - 标量部分和与 insert 变体均劣于基线（`acc_scalar_partial2/4/lane8` 1.182/1.282/1.242，`acc_vec_insert1/4` 1.202/1.242）；direct broadcast 组合（`acc_gather_direct1/4`）p50 同为 1.002，无额外收益。寄存器常驻预广播 `reg_direct_bcast`（按层 1~2 特征向量临时驻留，16 个 ymm 全占用）p50 1.062、最大误差 3.992e-6、非向量 995（-4）、栈操作数 804→704、总指令 4,258（向量 3,263、`vbroadcastss` 43），单独满足「标量指令下降且 p50<1.122」；与向量叶累加组合无额外 p50 收益，故未接入生成器。
 - 局部搜索/ILS 重分组：mean d 2.457→2.320（未达 <2.0 判据）、blend 操作 542→491、p50 1.062，判据未达，贪心重分组已接近局部最优，停止该方向。LUT 跨树交织布局 p50 1.162（>1.122）、误差 3.992e-6 不变；gather 边际成本由基线 1.062−0.640=0.422 降至交织后 1.002−0.640=0.362（降 14.2%，86% 留存），成本主要来自 gather 微码与端口而非缓存行，停止 LUT 布局方向。
-- 树组静态统计：16 树组 mean d=3.946（>3.3 阈值）、per-tree blend 1.096；32 树组 mean d=6.467、per-tree blend 0.986，但布码与寄存器压力无收益，不实现。相同结构树对 5,758/124,750=4.62%（<10%）、死层 0/3,000=0%（前提：breast_cancer 全样本、值域有界），不实现。Q24 决策翻转 1/1,707,000 且 int32 溢出值 63,277，Q16 翻转 202/1,707,000（trunc 189），不实现。叶值压缩 + popcount rank 不实现（只读 285,760 B 在 L2 内，收益有限），保留为硬预算时备选。
+- 树组静态统计：16 树组 mean d=3.946（>3.3 阈值）、per-tree blend 1.096；32 树组 mean d=6.467、per-tree blend 0.984，但指令与寄存器压力无收益，不实现。相同结构树对 5,758/124,750=4.62%（<10%）、死层 0/3,000=0%（前提：breast_cancer 全样本、值域有界），不实现。按六层 (feature, threshold) 等价类统计则 500 棵树归并为 281 类（34 个非单例类、最大类 103 棵、可省 219 棵 43.8% ≥ 5% 判据），已实现 `merge_identical=True` 并入生产生成器：CatBoost 500 树深度 6 实测 p50 0.722 ns/tree（相对 1.002 降 27.9%）、p99 0.882、569 样本最大误差 2.179e-6、10,000 样本 1.609e-6（`n_gt_1e4=0`），对象指令 2,447→1,964、函数字节 18,699→15,443、只读字节 138,688→80,740。Q24 决策翻转 1/1,707,000 且 int32 溢出值 63,277，Q16 翻转 202/1,707,000（trunc 189），不实现。叶值压缩 + popcount rank 不实现（只读 285,760 B 在 L2 内，收益有限），保留为硬预算时备选。
+- 指令构成与 CSE 缺口（round7）：新基线对象共 2,447 条（向量 2,357 / 非向量 90），最大单项 `vmovaps` 689、`vblendvps` 538、`vpand` 285、`vcmpgtps` 281、`vpor` 258、`vaddps` 63、`vmovdqa` 62、`vgatherdps` 62。62 组×6 层=372 个源组层，但 GCC 对相同 8-lane (feature, threshold) 向量做 CSE：唯一比较键 281（另 1 条 `vcmpeqps` 全 1 掩码）、唯一 (比较,层位) 按位与 285（4 层共享比较键但层位不同）、可达唯一 OR 258（`0|x` 折叠与公共部分 OR 复用）、`vpaddd` 58（相同完整索引 CSE，62 次 gather 共用）。缺口来自编译期 CSE，不是部分组层数不足或被跳过（生成器对全部 62 组各生成 6 层）。
+- 四消融新基线重测（round7，基线 1.002/1.122、2,447 指令）：索引换常数 0.720（Δ−0.282，−28.1%，486 指令）；特征向量换常数 0.800（Δ−0.202，−20.2%，1,890 指令）；LUT 值换常数保留 gather 1.062（Δ+0.060，2,671 指令）；去掉 gather 改常量累加 0.640（Δ−0.362，−36.1%，2,135 指令）。新基线下最大单项仍为叶 gather 链（36.1%），索引链 28.1%、特征供给 20.2%。
+- 内层循环代码字节与部分展开（round7）：生产内层展开区 18,143 B / 2,318 指令（整个 predict 18,699 B / 2,447 指令），占 32 KiB L1i 的 55.4%；改为表驱动通用循环体按 1/2/4 组展开（循环体 228/468/959 B，函数 807/1,047/1,885 B，173/213/360 指令）后 p50 为 3.126/3.106/3.006 ns/tree、p99 3.728/4.188/3.486，误差 1.353e-6 且 `n_gt_1e4=0`；代码体积缩小约 10~23 倍反而慢 3 倍，展开 1→4 仅改善 3.8%，说明 L1i 不是当前瓶颈，保留全展开专用组块。
+- 32 树组 AVX2 原型（round7，16 组×4 个 8-lane 子向量）：p50/p99 1.082/1.302（高于当前生产 1.002，旧判据 1.122 低 3.6%）、max_abs_err 1.529e-6（`n_gt_1e4=0`）、对象指令 2,500（2,447→2,500）、函数字节 19,975、只读字节 141,376、栈操作数 966、ymm 16/最大 15；AVX2 下 32 树组仍需每子向量一次 gather（16×4=64 次，多于 62 次），子向量 blend 609 次（1.218/树，高于 8 树组 538 次/1.084），per-tree blend 下降被 4 路子向量与寄存器/指令压力抵消，判据 p50<1.002 未达，不实现并停止该方向。
 - 阈值编号化（SoA 节点 5 B→2 B）：每层建全局条件表、节点存 uint16 条件号，`.rodata` 降 26.8%~31.5%（285,760→195,872 / 196,720 / 209,056 B），但 p50 延迟升 19.8%~22.7%（CatBoost 5.030/5.972→6.172/6.952、XGBoost 5.170/6.992→6.192/8.436、LightGBM 5.130/5.350→6.252/6.412 ns/tree），误差不变、`n_gt_1e4=0`；瓶颈在依赖链与条件号间接寻址，不采用。原预测“约 150 KB、2.7 ns/tree”未成立（实际 195,872~209,056 B、6.172~6.252 ns/tree）。
 - E8 完美哈希边界修正：同一特征多个阈值冲突会使部分 mask 不可达，可行键可少于 2^k；但非对称树可行键仍远大于叶数 L（深度 6 全树 feasible/叶：XGBoost 35,245.9x、LightGBM 3,698.4x；k≤20/12 子集 2,024.3x / 125.8x），CHD/PTHash 不能降到 O(L)。CatBoost 对称树可行键仅省 16.1%（32,000→26,834），CHD 下界 214,672 B 超过 dense 值表 128,000 B，PTHash 下界 120,753 B 仅省约 5.7% 且增加间接查表；保留 k≤12 dense、k>12 packed 分界。
 
@@ -604,6 +608,7 @@ treemodel2cpp.build_so(
     extra_flags=None,       # 额外编译参数
     accum_double=False,     # 叶值累加用 double（返回仍为 float_type）
     target_isa="auto",      # auto/avx2/avx512/scalar，自动选生成器与编译 flags
+    merge_identical=True,   # 合并相同分裂结构的 oblivious 树（叶值相加）
 )
 ```
 
@@ -620,6 +625,7 @@ treemodel2cpp.gen_header(
     group_size=None,        # branch_free 分组大小 (None=自动)
     accum_double=False,     # 叶值累加用 double，predict 返回 double（不支持 cstyle=True）
     target_isa="auto",      # auto/avx2/avx512/scalar
+    merge_identical=True,   # 合并相同分裂结构的 oblivious 树（叶值相加）
 )
 ```
 
@@ -652,7 +658,7 @@ $ ldd model.so
 | `method="soa_dedup_blend"` | `soa_dedup` + 可广播层预广播静态 blend | 高对称/高去重森林（CatBoost、部分 XGBoost） |
 | `method="cross_sample_simd"` | 跨样本批量 SIMD：列主序 `predict_batch_cols`，AVX2 8 样本 / AVX-512 16 样本通道 | float32 + SIMD；显式 opt-in，不进入 `auto`；16 通道需 `target_isa="avx512"`，depth≥10 且批量≥16 暂定有收益（depth 8/12 待补测） |
 
-`soa`、`oblivious_simd*`、`oblivious_hybrid_blend*`、`soa_dedup*`、`cross_sample_simd` 需要 SIMD 目标与 float32，`target_isa="scalar"` 或 `float_type="double"` 显式调用会报错（`cross_sample_simd` 也不支持 `accum_double=True` 与 `cstyle=True`）。其余生成参数：`float_type="float"|"double"`（double 禁用 SIMD LUT）；`accum_double=True`（叶值存储不变，累加与 C++ `predict` 返回 double，`build_so` 最终单次舍入到 `float_type`，不支持 `cstyle=True`）；`group_size=None|0|正整数`（`branch_free`/`if_else` 每函数树数，`0` 不分组）。显式 `method` 直接生成对应方法，`auto` 才执行构建期微基准。
+`soa`、`oblivious_simd*`、`oblivious_hybrid_blend*`、`soa_dedup*`、`cross_sample_simd` 需要 SIMD 目标与 float32，`target_isa="scalar"` 或 `float_type="double"` 显式调用会报错（`cross_sample_simd` 也不支持 `accum_double=True` 与 `cstyle=True`）。其余生成参数：`float_type="float"|"double"`（double 禁用 SIMD LUT）；`accum_double=True`（叶值存储不变，累加与 C++ `predict` 返回 double，`build_so` 最终单次舍入到 `float_type`，不支持 `cstyle=True`）；`group_size=None|0|正整数`（`branch_free`/`if_else` 每函数树数，`0` 不分组）；`merge_identical=True|False`（默认 `True`，oblivious 生成器合并各层特征索引与阈值完全相同的树并逐项相加叶值表，只改变 float32 求和顺序；`False` 保留原始树数，适用于需要逐位一致或核对逐树生成的场景）。显式 `method` 直接生成对应方法，`auto` 才执行构建期微基准。
 
 ## 发布与一致性门禁
 

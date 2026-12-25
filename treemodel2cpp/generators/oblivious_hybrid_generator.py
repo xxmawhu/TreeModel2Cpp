@@ -69,6 +69,7 @@ class ObliviousHybridGenerator(Generator):
         accum_double: bool = False,
         feature_mode: str = "gather",
         simd_isa: str = "avx2",
+        merge_identical: bool = True,
     ) -> None:
         if feature_mode not in ("gather", "blend", "blend_regroup"):
             raise ValueError(
@@ -108,6 +109,7 @@ class ObliviousHybridGenerator(Generator):
         self.supports_avx2 = supports_avx2
         self.supports_avx512 = supports_avx512
         self.accum_double = accum_double
+        self.merge_identical = merge_identical
 
     def generate(self, trees: list[TreeData], output_path: Path) -> None:
         content = self._build_header(trees)
@@ -177,6 +179,7 @@ class ObliviousHybridGenerator(Generator):
                         accum_double=self.accum_double,
                         feature_mode=self.feature_mode,
                         simd_isa=self.simd_isa,
+                        merge_identical=self.merge_identical,
                     )
                 )
             else:
@@ -187,6 +190,7 @@ class ObliviousHybridGenerator(Generator):
                     base_score=0.0,
                     use_strict_lt=self.use_strict_lt,
                     accum_double=self.accum_double,
+                    merge_identical=self.merge_identical,
                 )
             sub_header = sub_gen._build_header(group_trees)
             lines.append(self._strip_preamble(sub_header))

@@ -81,6 +81,7 @@ class ObliviousSimdGenerator(ObliviousGenerator):
         accum_double: bool = False,
         feature_mode: str = "gather",
         simd_isa: str = "avx2",
+        merge_identical: bool = True,
     ) -> None:
         if feature_mode not in ("gather", "blend", "blend_regroup"):
             raise ValueError(
@@ -103,6 +104,7 @@ class ObliviousSimdGenerator(ObliviousGenerator):
             base_score=base_score,
             use_strict_lt=use_strict_lt,
             accum_double=accum_double,
+            merge_identical=merge_identical,
         )
 
     def _reorder_oblivious_trees(

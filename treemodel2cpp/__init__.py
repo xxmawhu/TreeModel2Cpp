@@ -282,6 +282,7 @@ def gen_header(
     group_size: int | None = None,
     accum_double: bool = False,
     target_isa: str = "auto",
+    merge_identical: bool = True,
 ) -> None:
     """Generate C/C++ header file from trained tree model.
 
@@ -335,6 +336,11 @@ def gen_header(
             - "avx512": explicit 16-lane AVX-512F LUT generation
               (-mavx512f -mavx512vl, float32 only)
             - "scalar": disable SIMD LUT paths in auto selection
+        merge_identical: Merge oblivious trees whose split structure
+            (feature indices and emitted thresholds) is identical by summing
+            their leaf tables elementwise. Reduces evaluated trees for
+            symmetric models with duplicate splits; set False to keep the
+            original tree count (default: True).
 
     Raises:
         TypeError: If model is None or unsupported type
@@ -425,6 +431,7 @@ def gen_header(
             base_score=base_score,
             use_strict_lt=use_strict_lt,
             accum_double=accum_double,
+            merge_identical=merge_identical,
         )
     elif resolved_method in ("oblivious_simd", "oblivious_simd_blend_regroup"):
         generator = ObliviousSimdGenerator(
@@ -439,6 +446,7 @@ def gen_header(
                 else "gather"
             ),
             simd_isa=generator_isa,
+            merge_identical=merge_identical,
         )
     elif resolved_method in (
         "oblivious_hybrid",
@@ -460,6 +468,7 @@ def gen_header(
             supports_avx512=supports_avx512,
             feature_mode=hybrid_mode,
             simd_isa=generator_isa,
+            merge_identical=merge_identical,
         )
     elif resolved_method in ("soa_dedup", "soa_dedup_blend"):
         generator = SoaDedupGenerator(
@@ -538,6 +547,7 @@ def build_so(
     std: str | None = None,
     accum_double: bool = False,
     target_isa: str = "auto",
+    merge_identical: bool = True,
 ) -> Path:
     """Build shared library (.so) from trained tree model with C API.
 
@@ -570,6 +580,8 @@ def build_so(
              "avx512", or "scalar"). Auto detects AVX2 from /proc/cpuinfo
              (8-lane generator; avx512 is explicit opt-in) and generates +
              compiles the matching LUT path.
+        merge_identical: Merge oblivious trees with identical split structure
+             by summing leaf tables (default: True).
 
     Returns:
         Path to the generated .so file
@@ -662,6 +674,7 @@ def build_so(
             method=resolved_method,  # type: ignore[arg-type]
             accum_double=accum_double,
             target_isa=resolved_isa,
+            merge_identical=merge_identical,
         )
 
         wrapper_code = _generate_wrapper_cpp(

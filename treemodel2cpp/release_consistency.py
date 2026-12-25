@@ -146,6 +146,28 @@ def _read_methodtype_literal(root: Path) -> tuple[str, ...]:
     raise ValueError("MethodType Literal not found in types.py")
 
 
+def _read_function_keyword_default(
+    root: Path, func_name: str, keyword: str
+) -> object | None:
+    """Return the literal default of ``keyword`` in a public function."""
+    tree = _parse(root / "treemodel2cpp" / "__init__.py")
+    for node in tree.body:
+        if not isinstance(node, ast.FunctionDef) or node.name != func_name:
+            continue
+        args = node.args
+        pos_names = [a.arg for a in args.args]
+        defaults = list(args.defaults)
+        offset = len(pos_names) - len(defaults)
+        for idx, name in enumerate(pos_names):
+            if name == keyword and idx >= offset:
+                return ast.literal_eval(defaults[idx - offset])
+        for kwarg, default in zip(args.kwonlyargs, args.kw_defaults):
+            if kwarg.arg == keyword and default is not None:
+                return ast.literal_eval(default)
+        return None
+    return None
+
+
 def _extract_markdown_method_table(text: str) -> set[str]:
     return set(re.findall(r'^\|\s*`method="([a-z0-9_]+)"`\s*\|', text, re.M))
 
@@ -179,6 +201,10 @@ def check_consistency(
       6. Release mechanism wiring: pre-commit, commit hook and post-commit hook
          reference the consistency/release scripts (local only, no automatic
          PyPI upload) and ``docs/rules.md`` agrees with the release target paths.
+      7. Public ``merge_identical`` option: ``gen_header`` and ``build_so``
+         expose it with default ``True`` and both README and ADVANCED_METHODS
+         document it, so the productized equivalence-class merge cannot drift
+         out of the API or docs.
     """
     repo = find_repo_root(root)
     errors: list[str] = []
@@ -269,6 +295,21 @@ def check_consistency(
     for required in ("PyPI", "/opt/lib/site-packages"):
         if required not in rules:
             errors.append(f"docs/rules.md missing release target {required!r}")
+
+    for func_name in ("gen_header", "build_so"):
+        default = _read_function_keyword_default(repo, func_name, "merge_identical")
+        if default is None:
+            errors.append(
+                f"treemodel2cpp/__init__.py {func_name} missing merge_identical option"
+            )
+        elif default is not True:
+            errors.append(
+                f"treemodel2cpp/__init__.py {func_name} merge_identical default "
+                f"must be True, got {default!r}"
+            )
+    for rel, text in (("README.md", readme), ("docs/ADVANCED_METHODS.md", advanced)):
+        if "merge_identical" not in text:
+            errors.append(f"{rel} missing merge_identical documentation")
 
     required_markers: dict[str, tuple[tuple[str, ...], ...]] = {
         ".pre-commit-config.yaml": (("check_release_consistency.py",),),

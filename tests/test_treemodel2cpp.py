@@ -368,7 +368,11 @@ class TestObliviousGenHeader:
             path = Path(f.name)
         try:
             gen_header(
-                model, save_path=path, method="oblivious_scalar", namespace="test_os"
+                model,
+                save_path=path,
+                method="oblivious_scalar",
+                namespace="test_os",
+                merge_identical=False,
             )
             content = path.read_text()
             assert "namespace test_os" in content
@@ -391,6 +395,7 @@ class TestObliviousGenHeader:
                 save_path=path,
                 method="oblivious_simd",
                 namespace="test_osimd",
+                merge_identical=False,
             )
             content = path.read_text()
             assert "namespace test_osimd" in content
@@ -406,7 +411,12 @@ class TestObliviousGenHeader:
         with tempfile.NamedTemporaryFile(suffix=".hpp", delete=False) as f:
             path = Path(f.name)
         try:
-            gen_header(model, save_path=path, method="oblivious_simd")
+            gen_header(
+                model,
+                save_path=path,
+                method="oblivious_simd",
+                merge_identical=False,
+            )
             content = path.read_text()
             assert "REM = 5" in content  # 13 % 8 = 5 remainder
             assert "rfi[" in content

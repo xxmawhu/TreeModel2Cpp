@@ -50,6 +50,72 @@ def convert_trees_to_oblivious(
     return obl_trees
 
 
+def merge_identical_oblivious_trees(
+    obl_trees: list[ObliviousTreeData],
+    *,
+    use_strict_lt: bool = False,
+    float_type: str = "float",
+) -> list[ObliviousTreeData]:
+    """Merge oblivious trees with identical split structure.
+
+    DESIGN BACKGROUND:
+        Round-7 issue c24217de recomputed equivalence classes on the
+        CatBoost 500-tree depth-6 model: 500 trees collapse to 281 distinct
+        six-layer (feature, threshold) classes, saving 219 trees (43.8%).
+        Identical split conditions select the same leaf index for every
+        sample, so the sum over class members equals one lookup into the
+        elementwise sum of their leaf tables.  The only change is float32
+        summation order; measured max absolute error stays within 1e-4.
+
+    DESIGN RATIONALE:
+        Key by emitted split feature indices and formatted thresholds so two
+        trees merge only when their generated comparisons are identical.
+        Leaf values are summed in double precision before formatting to the
+        target float type.  First member order is preserved for deterministic
+        output and regrouping.
+
+    Args:
+        obl_trees: Converted oblivious trees.
+        use_strict_lt: Strict less-than comparison flag used for threshold
+            formatting.
+        float_type: Output float type ("float" or "double").
+
+    Returns:
+        List of merged trees in first-occurrence order.
+    """
+    if not obl_trees:
+        return obl_trees
+    order: list[tuple[object, ...]] = []
+    first: dict[tuple[object, ...], ObliviousTreeData] = {}
+    sums: dict[tuple[object, ...], list[float]] = {}
+    for tree in obl_trees:
+        key = (
+            tuple(tree.feature_ids),
+            tuple(
+                _fmt_threshold(th, use_strict_lt, float_type) for th in tree.thresholds
+            ),
+        )
+        if key not in first:
+            order.append(key)
+            first[key] = tree
+            sums[key] = list(tree.leaf_values)
+        else:
+            acc = sums[key]
+            for i, value in enumerate(tree.leaf_values):
+                acc[i] += value
+    return [
+        ObliviousTreeData(
+            tree_id=first[key].tree_id,
+            depth=first[key].depth,
+            num_leaves_original=first[key].num_leaves_original,
+            feature_ids=list(first[key].feature_ids),
+            thresholds=list(first[key].thresholds),
+            leaf_values=sums[key],
+        )
+        for key in order
+    ]
+
+
 def flatten_oblivious_forest(
     obl_trees: list[ObliviousTreeData],
 ) -> ObliviousForestData:
@@ -131,6 +197,7 @@ class ObliviousGenerator(Generator):
         base_score: float = 0.0,
         use_strict_lt: bool = False,
         accum_double: bool = False,
+        merge_identical: bool = True,
     ) -> None:
         self.namespace = namespace
         self.float_type = float_type
@@ -141,6 +208,7 @@ class ObliviousGenerator(Generator):
         # Leaf values remain float_type in storage; prediction accumulation can
         # use double to remove float32 summation drift (S6).
         self.accum_double = accum_double
+        self.merge_identical = merge_identical
         self.predict_type = "double" if accum_double else float_type
 
     def generate(self, trees: list[TreeData], output_path: Path) -> None:
@@ -156,6 +224,12 @@ class ObliviousGenerator(Generator):
 
     def _build_header(self, trees: list[TreeData]) -> str:
         obl_trees = convert_trees_to_oblivious(trees, max_k=self.max_k)
+        if self.merge_identical:
+            obl_trees = merge_identical_oblivious_trees(
+                obl_trees,
+                use_strict_lt=self.use_strict_lt,
+                float_type=self.float_type,
+            )
         obl_trees = self._reorder_oblivious_trees(obl_trees)
         forest_data = flatten_oblivious_forest(obl_trees)
 

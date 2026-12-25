@@ -166,6 +166,38 @@ def test_version_drift_detected(tmp_path: Path) -> None:
             ),
             "docs/rules.md missing release target",
         ),
+        (
+            lambda r: (r / "README.md").write_text(
+                (r / "README.md").read_text().replace("merge_identical", "merged")
+            ),
+            "README.md missing merge_identical documentation",
+        ),
+        (
+            lambda r: (r / "docs/ADVANCED_METHODS.md").write_text(
+                (r / "docs/ADVANCED_METHODS.md")
+                .read_text()
+                .replace("merge_identical", "merged")
+            ),
+            "docs/ADVANCED_METHODS.md missing merge_identical documentation",
+        ),
+        (
+            lambda r: (r / "treemodel2cpp/__init__.py").write_text(
+                (r / "treemodel2cpp/__init__.py")
+                .read_text()
+                .replace(
+                    "merge_identical: bool = True", "merge_identical: bool = False", 1
+                )
+            ),
+            "merge_identical default must be True",
+        ),
+        (
+            lambda r: (r / "treemodel2cpp/__init__.py").write_text(
+                (r / "treemodel2cpp/__init__.py")
+                .read_text()
+                .replace("    merge_identical: bool = True,\n", "", 1)
+            ),
+            "gen_header missing merge_identical option",
+        ),
     ],
 )
 def test_injected_drift_detected(tmp_path: Path, mutator: Any, needle: str) -> None:

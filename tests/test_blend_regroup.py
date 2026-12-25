@@ -150,11 +150,15 @@ def test_oblivious_simd_blend_regroup_prediction_and_blends(tmp_path: Path) -> N
     )
     blend_header = tmp_path / "blend.hpp"
     regroup_header = tmp_path / "blend_regroup.hpp"
-    ObliviousSimdGenerator(namespace="blend_test", feature_mode="blend").generate(
-        trees, blend_header
-    )
     ObliviousSimdGenerator(
-        namespace="regroup_test", feature_mode="blend_regroup"
+        namespace="blend_test",
+        feature_mode="blend",
+        merge_identical=False,
+    ).generate(trees, blend_header)
+    ObliviousSimdGenerator(
+        namespace="regroup_test",
+        feature_mode="blend_regroup",
+        merge_identical=False,
     ).generate(trees, regroup_header)
     blend_count = blend_header.read_text().count("_mm256_blendv_ps")
     regroup_count = regroup_header.read_text().count("_mm256_blendv_ps")
@@ -186,6 +190,7 @@ def test_vector_leaf_accumulation_generated_and_exact(
     ObliviousSimdGenerator(
         namespace="vec_leaf",
         feature_mode=feature_mode,
+        merge_identical=False,
     ).generate(trees, header)
     text = header.read_text()
     assert "_mm256_i32gather_ps(gl, offs, 4)" in text
@@ -199,6 +204,7 @@ def test_vector_leaf_accumulation_generated_and_exact(
         namespace="vec_leaf_double",
         feature_mode=feature_mode,
         accum_double=True,
+        merge_identical=False,
     ).generate(trees, double_header)
     double_text = double_header.read_text()
     assert "inline double predict(" in double_text
@@ -235,6 +241,7 @@ def test_avx512_blend_regroup_header_compiles(tmp_path: Path) -> None:
         namespace="avx512_test",
         feature_mode="blend_regroup",
         simd_isa="avx512",
+        merge_identical=False,
     ).generate(trees, header)
     text = header.read_text()
     assert "__m512" in text

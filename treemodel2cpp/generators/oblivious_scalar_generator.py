@@ -30,6 +30,7 @@ class ObliviousScalarGenerator(ObliviousGenerator):
         base_score: float = 0.0,
         use_strict_lt: bool = False,
         accum_double: bool = False,
+        merge_identical: bool = True,
     ) -> None:
         super().__init__(
             namespace=namespace,
@@ -38,6 +39,7 @@ class ObliviousScalarGenerator(ObliviousGenerator):
             base_score=base_score,
             use_strict_lt=use_strict_lt,
             accum_double=accum_double,
+            merge_identical=merge_identical,
         )
 
     def _generate_predict_function(self, data: ObliviousForestData) -> str:
