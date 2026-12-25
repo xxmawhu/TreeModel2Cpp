@@ -325,7 +325,9 @@ class TreeData:
         return f"{bool_decl_str}\n    return {expr_str};"
 
     def _compute_max_depth(self) -> int:
-        """从树结构推算最大深度."""
+        """从树结构推算最大深度；单叶树深度为 0."""
+        if self.num_leaves <= 1 or not self.left_child:
+            return 0
         max_d = [0]
 
         def traverse(node_id: int, d: int) -> None:

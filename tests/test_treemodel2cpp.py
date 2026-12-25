@@ -452,6 +452,7 @@ class TestXGBoostTextDump:
         assert tree.leaf_value == [0.123]
         assert tree.split_feature == []
         assert tree.threshold == []
+        assert tree._compute_max_depth() == 0
 
     def test_parse_text_tree_deep(self) -> None:
         """Parse deep tree (depth=3, 8 leaves)."""

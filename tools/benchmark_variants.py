@@ -3,7 +3,13 @@
 
 Unified methodology (see docs/OPTIMIZATION_HISTORY_AND_LIMITS.md):
 - sklearn breast_cancer train/test split (test_size=100, random_state=42)
-- CatBoost 500 depth=6, XGBoost 500 max_depth=6, LightGBM 31/63/127
+- CatBoost 500 trees depth=6
+- XGBoost 500 trees max_depth=6 with min_child_weight=0, lambda=0
+  (XGBoost's default min_child_weight=1 collapses later boosting rounds on
+  this dataset to depth-1 stumps; zero keeps all 500 trees at max depth 6)
+- LightGBM 500 trees max_depth=6, num_leaves=64, min_child_samples=20,
+  min_sum_hessian_in_leaf=0
+  (default has no depth cap and reaches depth 15)
 - g++ -std=c++17 -O3 -march=native -mavx2 -fno-omit-frame-pointer
   (override with --flags, e.g. to compare AVX-512 and AVX2 targets on the same host)
 - taskset single CPU, clock_gettime per sample, 200 warmup passes,
@@ -17,12 +23,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shlex
 import socket
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
-import re
 from typing import Any
 
 import numpy as np
@@ -33,6 +40,7 @@ sys.path.insert(0, str(ROOT))
 
 import treemodel2cpp  # noqa: E402
 from treemodel2cpp.core.auto_plan import plan_auto_from_model  # noqa: E402
+from treemodel2cpp.core.parser import ModelParser  # noqa: E402
 from treemodel2cpp.types import MethodType  # noqa: E402
 
 OUT_ROOT = ROOT / ".var" / "bench"
@@ -59,10 +67,21 @@ ALL_METHODS: list[MethodType] = [
 DEFAULT_MODELS = (
     "catboost",
     "xgboost",
+    "lightgbm_d6",
+)
+LEGACY_LIGHTGBM_MODELS = (
     "lightgbm_31",
     "lightgbm_63",
     "lightgbm_127",
 )
+SUPPORTED_MODELS = DEFAULT_MODELS + LEGACY_LIGHTGBM_MODELS
+# Fail closed when a default model silently degrades (e.g. XGBoost default
+# min_child_weight=1 produced 370 depth-1 stumps out of 500 trees).
+EXPECTED_MODEL_SHAPE = {
+    "catboost": (500, 6),
+    "xgboost": (500, 6),
+    "lightgbm_d6": (500, 6),
+}
 N_SAMPLES = 100
 N_PASSES = 2000
 N_WARMUP = 200
@@ -118,6 +137,10 @@ def build_models(
                 "eta": 0.1,
                 "objective": "binary:logistic",
                 "seed": 42,
+                # Keep all 500 trees at max_depth=6 on this small dataset.
+                "min_child_weight": 0.0,
+                "lambda": 0.0,
+                "nthread": 1,
             },
             dtr,
             num_boost_round=500,
@@ -133,15 +156,36 @@ def build_models(
         import lightgbm as lgb
 
         for name in lgb_names:
-            num_leaves = int(name.split("_", 1)[1])
-            params = {
-                "objective": "binary",
-                "num_leaves": num_leaves,
-                "learning_rate": 0.1,
-                "seed": 42,
-                "verbose": -1,
-                "num_threads": 1,
-            }
+            if name == "lightgbm_d6":
+                num_leaves = 64
+                params = {
+                    "objective": "binary",
+                    "max_depth": 6,
+                    "num_leaves": num_leaves,
+                    "learning_rate": 0.1,
+                    "seed": 42,
+                    "verbose": -1,
+                    "num_threads": 1,
+                    # Keep all 500 rounds at the depth-6 allocation. Default
+                    # min_sum_hessian_in_leaf=1e-3 stops early (459 trees) and
+                    # produces shallow trees; zero floor with
+                    # min_child_samples=20 yields 500 trees with max depth 6.
+                    "min_child_samples": 20,
+                    "min_sum_hessian_in_leaf": 0.0,
+                    "min_split_gain": 0.0,
+                }
+            else:
+                # Legacy names preserve the historical unconstrained-depth
+                # configuration used by earlier experiment tables.
+                num_leaves = int(name.split("_", 1)[1])
+                params = {
+                    "objective": "binary",
+                    "num_leaves": num_leaves,
+                    "learning_rate": 0.1,
+                    "seed": 42,
+                    "verbose": -1,
+                    "num_threads": 1,
+                }
             model = lgb.train(
                 params,
                 lgb.Dataset(x_tr, label=y_tr),
@@ -489,7 +533,13 @@ def main() -> int:
     parser.add_argument(
         "--models",
         default=",".join(DEFAULT_MODELS),
-        help="comma-separated subset of " + ",".join(DEFAULT_MODELS),
+        help=(
+            "comma-separated subset of "
+            + ",".join(DEFAULT_MODELS)
+            + " (legacy: "
+            + ",".join(LEGACY_LIGHTGBM_MODELS)
+            + ")"
+        ),
     )
     parser.add_argument(
         "--cpu",
@@ -506,7 +556,7 @@ def main() -> int:
     _setup_logger()
 
     names = [n.strip() for n in args.models.split(",") if n.strip()]
-    unknown = [n for n in names if n not in DEFAULT_MODELS]
+    unknown = [n for n in names if n not in SUPPORTED_MODELS]
     if unknown:
         logger.error("unknown models: {}", unknown)
         return 2
@@ -522,12 +572,29 @@ def main() -> int:
     for name, (model, samples, refs) in models.items():
         model_dir = OUT_ROOT / name
         model_dir.mkdir(parents=True, exist_ok=True)
-        if name == "xgboost":
-            n_trees = int(len(model.get_dump()))  # type: ignore[attr-defined]
-        elif name == "catboost":
-            n_trees = int(model.tree_count_)  # type: ignore[attr-defined]
-        else:
-            n_trees = int(model.num_trees())  # type: ignore[attr-defined]
+        trees = ModelParser().parse(model)
+        n_trees = len(trees)
+        depths = [tree._compute_max_depth() for tree in trees]
+        depth_hist = Counter(depths)
+        max_depth = max(depths) if depths else 0
+        capacity = len(trees) * (1 << max_depth) if max_depth > 0 else len(trees)
+        fill_rate = (
+            sum(tree.num_leaves for tree in trees) / capacity if capacity else 0.0
+        )
+        logger.info(
+            "{} model stats: trees={} max_depth={} depth_hist={} fill={:.3f}",
+            name,
+            n_trees,
+            max_depth,
+            dict(sorted(depth_hist.items())),
+            fill_rate,
+        )
+        expected = EXPECTED_MODEL_SHAPE.get(name)
+        if expected is not None and (n_trees, max_depth) != expected:
+            raise ValueError(
+                f"{name}: expected (n_trees, max_depth)={expected}, "
+                f"got {(n_trees, max_depth)} with depth_hist={dict(depth_hist)}"
+            )
         exe = _write_harness(model_dir, samples, refs)
         method_results: dict[str, Any] = {}
         for method in ALL_METHODS:
@@ -556,6 +623,12 @@ def main() -> int:
             )
         results["models"][name] = {
             "n_trees": n_trees,
+            "max_depth": max_depth,
+            "depth_histogram": {str(k): v for k, v in sorted(depth_hist.items())},
+            "avg_leaves": (
+                sum(tree.num_leaves for tree in trees) / n_trees if n_trees else 0.0
+            ),
+            "fill_rate": fill_rate,
             "methods": method_results,
         }
 

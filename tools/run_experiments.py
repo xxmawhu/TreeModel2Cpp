@@ -8,6 +8,9 @@ E6 float32/double/partial4 accumulation and E7 build-time auto selection.
 The methodology matches docs/OPTIMIZATION_HISTORY_AND_LIMITS.md, with a
 smaller default workload (``--quick``) so a full pass finishes in minutes.
 Use ``--full`` for the 2000 passes x 3 runs publication-grade profile.
+Default models use the unified depth-6 configuration from
+``benchmark_variants.build_models``: CatBoost 500xd6, XGBoost 500xd6 with
+``min_child_weight=0, lambda=0``, LightGBM 500xd6 with ``num_leaves=64``.
 
 Usage:
     python3 tools/run_experiments.py              # quick profile
@@ -638,6 +641,16 @@ def _model_keys() -> dict[str, list[MethodType]]:
             "oblivious_hybrid_blend",
             "oblivious_hybrid_blend_regroup",
         ],
+        "lightgbm_d6": [
+            "branch_free",
+            "soa",
+            "soa_dedup",
+            "soa_dedup_blend",
+            "oblivious_scalar",
+            "oblivious_hybrid",
+            "oblivious_hybrid_blend",
+            "oblivious_hybrid_blend_regroup",
+        ],
         "lightgbm_31": [
             "branch_free",
             "oblivious_scalar",
@@ -730,7 +743,7 @@ def main() -> int:
     else:
         bv.N_PASSES, bv.N_RUNS, bv.N_WARMUP = 300, 3, 100
     names = [n.strip() for n in args.models.split(",") if n.strip()]
-    unknown = [n for n in names if n not in bv.DEFAULT_MODELS]
+    unknown = [n for n in names if n not in bv.SUPPORTED_MODELS]
     if unknown:
         logger.error("unknown models: {}", unknown)
         return 2

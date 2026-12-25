@@ -13,8 +13,9 @@ DESIGN RATIONALE:
     - d histograms and expected blend ops before/after affinity regrouping
     - effective feature pool size per depth (distinct features among LUT
       trees at that depth), to explain when regrouping can reduce blends
-    Configurations cover CatBoost depths 4/6/8/10, XGBoost max_depth 4/6/8,
-    LightGBM num_leaves 15/31/63/127, and synthetic symmetric forests with
+    Configurations cover CatBoost depths 4/6/8/10, XGBoost max_depth 4/6/8
+    with min_child_weight=0/lambda=0 so all 500 trees keep the requested depth,
+    LightGBM max_depth=6 num_leaves 15/31/63, and synthetic symmetric forests with
     feature pool sizes 2..32.  LUT cutoff follows production hybrid k_cap=12.
 
 EVIDENCE:
@@ -213,6 +214,11 @@ def _build_real_trees(namespace: str) -> dict[str, list[TreeData]]:
                     "eta": 0.1,
                     "objective": "binary:logistic",
                     "seed": 42,
+                    # Keep all 500 trees at the requested depth; default
+                    # min_child_weight=1 collapses later trees to stumps.
+                    "min_child_weight": 0.0,
+                    "lambda": 0.0,
+                    "nthread": 1,
                 },
                 dtr,
                 num_boost_round=500,
@@ -221,15 +227,20 @@ def _build_real_trees(namespace: str) -> dict[str, list[TreeData]]:
     if "lightgbm" in namespace:
         import lightgbm as lgb
 
-        for leaves in (15, 31, 63, 127):
+        for leaves in (15, 31, 63):
             model = lgb.train(
                 {
                     "objective": "binary",
+                    "max_depth": 6,
                     "num_leaves": leaves,
                     "learning_rate": 0.1,
                     "seed": 42,
                     "verbose": -1,
                     "num_threads": 1,
+                    # Same depth-6 stable setting as benchmark_variants.py.
+                    "min_child_samples": 20,
+                    "min_sum_hessian_in_leaf": 0.0,
+                    "min_split_gain": 0.0,
                 },
                 lgb.Dataset(x_train, label=y_train),
                 num_boost_round=500,
