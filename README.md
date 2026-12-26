@@ -237,7 +237,7 @@ g++ -std=c++17 -O3 -march=native -fopenmp -o main main.cpp
 
 ### 典型对比测试：500 棵树、深度 6（CatBoost / XGBoost / LightGBM）
 
-统一口径：sklearn `breast_cancer`（30 特征，469 训练 / 100 测试，`random_state=42, stratify=y`），同一台机器、同一组编译 flags、同一次基准中生成三个深度 6 模型并测试全部生产方法。硬件为 AMD EPYC 7543（Zen3，无 AVX-512；lscpu：Thread(s) per core=2、Core(s) per socket=32、Socket(s)=2），g++ 13.3.0，`-std=c++17 -O3 -march=native -mavx2 -fno-omit-frame-pointer`，`taskset` 绑定空闲物理核，测量期间兄弟核忙占比中位 ≤0.101；每方法 3 次独立重复中位数，每次 2000 轮 × 100 样本，预热 200 轮，报告 p50/p99（ns/tree）。AWS 列机器为 Intel Xeon Platinum 8375C 2 vCPU（Ice Lake；Thread(s) per core=2、Core(s) per socket=1、Socket(s)=1，两个 vCPU 为同一物理核），兄弟核忙占比 ≤0.027。全部方法 569 个测试样本 `n_gt_1e4=0`，最大绝对误差 max 8.73e-5、99.9 分位 8.33e-5；10,000 压力样本 max 8.50e-5、99.9 分位 7.61e-5。表 24/25 每格 3 次重复的 min/max 区间、差异小于区间的格子、兄弟核空闲重测与 lscpu 见 docs `OPTIMIZATION_HISTORY_AND_LIMITS.md`“重复区间与兄弟核条件”小节。
+统一口径：sklearn `breast_cancer`（30 特征，469 训练 / 100 测试，`random_state=42, stratify=y`），同一台机器、同一组编译 flags、同一次基准中生成三个深度 6 模型并测试深度 6 单样本可用方法。硬件为 AMD EPYC 7543（Zen3，无 AVX-512；lscpu：Thread(s) per core=2、Core(s) per socket=32、Socket(s)=2），g++ 13.3.0，`-std=c++17 -O3 -march=native -mavx2 -fno-omit-frame-pointer`，`taskset` 绑定空闲物理核，测量期间兄弟核忙占比中位 ≤0.101；每方法 3 次独立重复中位数，每次 2000 轮 × 100 样本，预热 200 轮，报告 p50/p99（ns/tree）。AWS 列机器为 Intel Xeon Platinum 8375C 2 vCPU（Ice Lake；Thread(s) per core=2、Core(s) per socket=1、Socket(s)=1，两个 vCPU 为同一物理核），兄弟核忙占比 ≤0.027。全部已测方法 569 个测试样本 `n_gt_1e4=0`，最大绝对误差 max 8.73e-5（LightGBM `soa`/`soa_dedup`/`soa_dedup_blend` 三者同值）、99.9 分位 8.33e-5；10,000 压力样本 max 8.50e-5、99.9 分位 7.61e-5。表 24/25 每格 3 次重复的 min/max 区间、差异小于区间的格子、兄弟核空闲重测与 lscpu 见 docs `OPTIMIZATION_HISTORY_AND_LIMITS.md`“重复区间与兄弟核条件”小节。
 
 模型配置与实测结构：
 
@@ -247,7 +247,7 @@ g++ -std=c++17 -O3 -march=native -fopenmp -o main main.cpp
 | XGBoost | `num_boost_round=500, max_depth=6, eta=0.1, seed=42, min_child_weight=0, lambda=0` | 500 棵深度 6，平均叶数 23.27，fill=0.364，max k=33 |
 | LightGBM | `num_boost_round=500, max_depth=6, num_leaves=64, min_child_samples=20, min_sum_hessian_in_leaf=0, min_split_gain=0` | 499 棵深度 6 + 1 棵深度 5，平均叶数 17.82，fill=0.279，max k=23 |
 
-全部生产方法详细对比（含 `if_else`；`if_else` 用于小模型或核对生成代码，不参与 `auto` 候选，其 AWS 列未测；`auto` 为选型入口，构建期实测结果另见下表）。Zen3 列为本地实测（`if_else` 为同机同 flags 补充实测），AWS 列为同一模型在 Ice Lake 2 vCPU 空闲实例上 g++ 15.2.0 `-march=native` 的实测；`Zen3 相对最快` 为该模型内 p50 与该模型 Zen3 最快 p50 的比值。三模型 `soa` 行的 Zen3 数值与误差为 round7 向量叶累加实测（每模型 3 次独立脚本重复取中位数，误差为 100 样本口径），其余方法及 AWS 列为 round5/6 实测（AWS `soa` 未做向量叶重测）：
+深度 6 单样本可用方法详细对比（含 `if_else`；`if_else` 用于小模型或核对生成代码，不参与 `auto` 候选，其 AWS 列未测；`cross_sample_simd` 走 `predict_batch_cols` 跨样本批量接口，不在本表；`auto` 为选型入口，构建期实测结果另见下表）。Zen3 列为本地实测（`if_else` 为同机同 flags 补充实测），AWS 列为同一模型在 Ice Lake 2 vCPU 空闲实例上 g++ 15.2.0 `-march=native` 的实测；`Zen3 相对最快` 为该模型内 p50 与该模型 Zen3 最快 p50 的比值。三模型 `soa` 行的 Zen3 数值与误差为 round7 向量叶累加实测（每模型 3 次独立脚本重复取中位数，误差为 100 样本口径），其余方法及 AWS 列为 round5/6 实测（AWS `soa` 未做向量叶重测）：
 
 | 模型 | 方法 | Zen3 p50/p99 (ns/tree) | AWS 原生 p50/p99 (ns/tree) | Zen3 相对最快 | `.rodata` (B) | 最大绝对误差 |
 |------|------|------------------------|----------------------------|---------------|---------------|--------------|
@@ -409,7 +409,7 @@ ymm16 未快于 ymm8（CatBoost 0.998 vs 0.986），三种宽度基本持平；1
 | `oblivious_hybrid_blend` | 1.584/1.702 | 92,112 | 6.49e-6 |
 | `oblivious_hybrid` | 2.706/2.846 | 99,904 | 6.49e-6 |
 
-混合 k 时 hybrid 路径按 k 分组处理，避免小 k 树被补齐到最大 k（本例省 34.8% 只读字节），并因 k=4 组层数更短而 p50 更快；全部树同 k（如 depth 6 CatBoost）时 hybrid 退化为子组包装，两个方法等价。三个模型 soa 只读字节同为 285,760 B 是补齐到 `2^depth` 所致（只由树数与深度决定）；XGBoost `oblivious_hybrid` 与 `oblivious_hybrid_blend` 同为 38,112 B 是混合 k 下 blend 只改特征供给、不改表结构。
+混合 k 时 hybrid 路径按 k 分组处理，避免小 k 树被补齐到最大 k（本例省 34.8% 只读字节），并因 k=4 组层数更短而 p50 更快；全部树同 k（如 depth 6 CatBoost）时 hybrid 退化为子组包装，两个方法等价。三个模型 soa 只读字节同为 285,760 B 是补齐到 `2^depth` 所致（只由树数与深度决定）；XGBoost `oblivious_hybrid` 与 `oblivious_hybrid_blend` 同为 38,112 B 是混合 k 下 blend 只改特征供给、不改表结构。表 9 S6 的 soa `accum_double` 只读 285,692 B 与表 6 soa 285,760 B 差 68 B；数据表 `fi_d0..5`/`th_d0..5`/`lv` 净字节同为 285,500 B，差值来自编译器生成常量与对齐填充，与原生/交叉产物差 ≤136 B 同属代码生成差异。
 
 ##### 其他已排除方向与消融结论
 
@@ -489,7 +489,7 @@ python3 tools/evaluate_blend_regroup.py \
 覆盖范围：
 
 - 模型与场景：CatBoost/XGBoost/LightGBM 各 500 棵树深度 6；CatBoost 深度 4/6/8/10、XGBoost 深度 4/6/8、LightGBM depth=6 num_leaves 15/31/63；合成 CatBoost 特征池 2~32。
-- 方法：主表 10 个生产方法 + `if_else`，以及 `auto` 构建期选型；覆盖 SIMD/标量、LUT/hybrid、blend/regroup、SoA/dedup；SoA 向量叶累加由 `tests/test_soa_vector_leaf.py` 覆盖 8/9/12/17 树（含尾部标量）、strict_lt、base_score、gather 指令形态、`accum_double` 与 double 标量保持；跨样本 `cross_sample_simd` 覆盖 AVX2/AVX-512 生成、混合深度、比较语义、base_score、尾样本与 `.so` 批量 C ABI。
+- 方法：表 24/25 覆盖 10 个深度 6 单样本可用方法（CatBoost；XGBoost 与 LightGBM 各 7 个），另含 `if_else` 与 `auto` 构建期选型；覆盖 SIMD/标量、LUT/hybrid、blend/regroup、SoA/dedup；SoA 向量叶累加由 `tests/test_soa_vector_leaf.py` 覆盖 8/9/12/17 树（含尾部标量）、strict_lt、base_score、gather 指令形态、`accum_double` 与 double 标量保持；跨样本 `cross_sample_simd` 覆盖 AVX2/AVX-512 生成、混合深度、比较语义、base_score、尾样本与 `.so` 批量 C ABI。
 - 硬件与编译：Zen3（AVX2，g++ 13.3.0）与 Ice Lake 2 vCPU（g++ 15.2.0，AVX2 编译/原生/AVX-512 16 通道，含跨样本 16 样本通道）；每个配置报告 p50/p99、`.rodata`、最大绝对误差与 `n_gt_1e4`。
 - 正确性：已测组合 `n_gt_1e4=0`；569 测试样本 max 8.73e-5、99.9 分位 8.33e-5，10,000 压力样本 max 8.50e-5、99.9 分位 7.61e-5；`accum_double=True` 误差 8.44e-8。单元测试覆盖与通过状态以 `pytest tests/` 及 CI 实测为准（不同模型库版本的可运行用例数不同，本文不写死数量）。
 
