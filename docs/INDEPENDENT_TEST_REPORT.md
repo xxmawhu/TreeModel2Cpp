@@ -210,3 +210,28 @@ cd /ai/system-common-library/treemodel2cpp
 - 本次独立测试未修改 `treemodel2cpp/` 生产代码；缺陷清单应作为后续修复与回归用例输入（`plan/` 与 issue 记录）。
 - 效率章节仅整理和引用 `docs/OPTIMIZATION_HISTORY_AND_LIMITS.md`、`docs/METHOD_BEST_SCENARIOS.md` 已有实测数据，并给出待验证假设；未新增 benchmark 运行，避免把未验证估计写成结论。
 - 本报告对应测试脚本：`scripts/independent_test.py`；结果 JSON 与图表可由上述复现命令重新生成。
+
+## 2026-12-30 QA 0.3.0 失败案例核对
+
+- 核对来源：QA 项目 `check-treemodel2cpp` 报告 `reports/treemodel2cpp-qa-report-20261230.md`（Notion 页面 `TreeModel2Cpp 独立功能测试 QA 报告`，id `446a8c20-1f7e-816e-8665-ee5faa385386`），被检版本 treemodel2cpp 0.3.0（安装版 `__version__="0.3.0"`，git HEAD `372942c`）。
+- QA 结果：128 例 × 3 次重复全部稳定；PASS 102、REJECT_PASS 11、FAIL 11、ERROR 4。15 条失败/报错与本报告已记录的 10 类机制逐条对应，无新增问题类别：
+
+| QA record_id | 对应本报告既有问题 | QA 实测最大误差 / 现象 |
+|--------------|--------------------|------------------------|
+| `multi_load_a_then_b_second`、`multi_load_b_then_a_second` | 1. 多共享库同进程叶表符号冲突 | 后加载库 1.91098、1.81636（16/16 超限）；`nm -D` 两库均含 `u _ZZN2ml7predictEPKfmE3glv` 等 `STB_GNU_UNIQUE` 符号 |
+| `edge_lgb_missing_nan`、`edge_xgb_missing_nan`、`edge_cat_missing_nan` | 2. 三框架 NaN 路由错误 | 5.05856、3.88145、3.69702（11/16、11/16、14/16 超限） |
+| `edge_lgb_categorical`、`edge_cat_categorical` | 3. LightGBM/CatBoost 类别特征未支持 | 2.79546、1.23652（15/16、16/16 超限） |
+| `edge_cat_scale_bias` | 5. CatBoost `scale_and_bias` 忽略 `scale` | 2.70901（16/16 超限） |
+| `edge_cat_lossguide`、`edge_cat_depthwise` | 二能力限制：非 oblivious 生长策略 | `ValueError: No trees found in model.` |
+| `edge_lgb_multiclass` | 6. LightGBM 多分类输出类别和 | 4.12557（8/8 超限，实际为各类 margin 之和） |
+| `edge_cat_multiclass` | 7. CatBoost 多分类解析报错 | `Tree 0: split_feature has 7, expected 23` |
+| `edge_lgb_linear_tree` | 8. LightGBM 线性树忽略叶系数 | 0.595139（16/16 超限） |
+| `edge_lgb_const_soa` | 9. 单叶常数树 `soa` 编译失败 | `All compilation flag candidates failed for method='soa'` |
+| `edge_hdr_empty_batch_O0` | 10. 头文件空批量向量重载除零 | `returncode=-8`（SIGFPE） |
+
+- 数值差异说明：QA 随机种子为 `20261230`、XGBoost 3.2.0，本报告随机种子为 `20261226`、XGBoost 3.5.0，因此同类缺陷的具体误差数值不同，但失败用例、机制与代码路径一致。
+- 0.3.0 代码核对（只读）：
+  - `treemodel2cpp/core/parser.py` 中未解析 LightGBM `decision_type`/`default_left`、XGBoost JSON 节点 `missing`、CatBoost `nan_value_treatment`；生成 C++ 使用普通浮点比较，NaN 比较恒假。
+  - `treemodel2cpp/generators/oblivious_simd_generator.py` 第 236 行外部链接 `inline predict` 内第 259~261 行生成 `static const gfi/gth/glv`；`oblivious_hybrid_generator.py` 在子命名空间 `_tm2c_lut_k*` 内同样生成函数内静态 `glv`；编译产物 `nm -D` 中 `mm_oblivious_simd_*.so`、`mm_oblivious_hybrid*.so` 均含 `u` 符号，`mm_branch_free_*.so`、`mm_oblivious_scalar_*.so` 不含 `u` 符号。
+- 受影响使用场景与临时使用限制已写入根目录 `README.md`「已知缺陷与临时使用限制（0.3.0）」：多 `.so` 单进程加载改为进程隔离；含 NaN 输入强制 fail-closed 校验；类别特征/自定义 scale/多分类/linear_tree 模型限制使用；`soa` 单叶常数树换方法；空批量显式判空；非 oblivious CatBoost 仅显式报错。
+- 后续处理：低优先级，本次不修改实现；后续优先修复静默错误（多库符号冲突、NaN 路由），再处理类别特征、scale_and_bias、多分类、linear_tree 与边界问题。任一修复发布新版本后，由 QA 按同一 128 例套件（3 次重复）复验：15 条失败/报错用例应转为 PASS 或 REJECT_PASS，多库双向加载误差 ≤ 1e-4 且 `nm -D` 无 `u` 符号，NaN 三框架误差 ≤ 1e-4 且 `n_gt_tol=0`，全量回归通过；复验结果回写 QA 报告与本项目页面后闭环。
