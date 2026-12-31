@@ -111,7 +111,7 @@ def test_version_drift_detected(tmp_path: Path) -> None:
     _make_minimal_repo(repo)
     pyproject = repo / "pyproject.toml"
     pyproject.write_text(
-        pyproject.read_text().replace('version = "0.3.1"', 'version = "9.9.9"', 1)
+        pyproject.read_text().replace('version = "0.3.2"', 'version = "9.9.9"', 1)
     )
     errors = release_consistency.check_consistency(repo)
     assert any("version mismatch" in e for e in errors)

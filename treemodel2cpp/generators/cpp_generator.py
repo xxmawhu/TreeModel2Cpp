@@ -40,8 +40,6 @@ class CPPGenerator(Generator):
         self.base_score = base_score
         self.accum_double = accum_double
         self.suffix = "f" if float_type == "float" else ""
-        # H13: traversal group functions benefit from O3; bool_opr keeps Os.
-        self.opt_level = "O3" if method in ("if_else", "branch_free") else "Os"
 
         if group_size is not None and group_size < 0:
             raise ValueError(f"group_size must be >= 0, got {group_size}")
@@ -119,12 +117,14 @@ class CPPGenerator(Generator):
             f"Grouping {len(trees)} trees into {len(groups)} groups (size={group_size})"
         )
 
+        opt = self._select_opt_level(groups)
+
         # Generate group functions
         for group_idx, group in enumerate(groups):
-            lines.append(self._generate_group_function(group, group_idx))
+            lines.append(self._generate_group_function(group, group_idx, opt))
             lines.append("")
 
-        lines.append(self._generate_predict_function(groups))
+        lines.append(self._generate_predict_function(groups, opt))
         lines.append("")
         lines.append(self._generate_batch_predict_function(trees))
 
@@ -133,20 +133,47 @@ class CPPGenerator(Generator):
 
         return "\n".join(lines)
 
-    def _generate_group_function(self, group: list[TreeData], group_idx: int) -> str:
+    def _select_opt_level(self, groups: list[list[TreeData]]) -> str:
+        """Select the per-function GCC optimization attribute for this forest.
+
+        DESIGN BACKGROUND:
+            H13 (0.3.1) unconditionally switched branch_free/if_else traversal
+            functions from Os to O3. QA re-verification on xgboost 3.5.0
+            500-tree depth-6 models (no single-leaf trees) measured a 17%
+            single-sample slowdown and +54.5% instructions (44,596 -> 68,883).
+        DESIGN RATIONALE:
+            O3 only pays off when constant folding actually removes traversal
+            code from a multi-tree group (single-leaf trees folded into the
+            group accumulator).  The predicate is deterministic from the
+            generated forest structure (no numeric threshold): O3 iff at least
+            one multi-tree group contains a single-leaf constant tree, else
+            keep the 0.3.0 Os baseline.  bool_opr always keeps Os.
+        EVIDENCE:
+            check-treemodel2cpp issue 20261231-085933-a5c43d4c
+            (signature treemodel2cpp-0.3.1-h13-regression-xgboost35-20261231).
+        """
+        if self.method not in ("if_else", "branch_free"):
+            return "Os"
+        has_folded_constant = any(
+            len(group) > 1 and any(t.num_leaves == 1 for t in group) for group in groups
+        )
+        return "O3" if has_folded_constant else "Os"
+
+    def _generate_group_function(
+        self, group: list[TreeData], group_idx: int, opt: str
+    ) -> str:
         """Generate a function that predicts for a group of trees.
 
         For group_size=1, this is equivalent to a single tree function.
         For group_size>1, multiple trees are combined into one function.
         """
         ft = self.float_type
-        opt = self.opt_level
         suffix = self.suffix
 
         if len(group) == 1:
             # Single tree: use original single-tree function format
             tree = group[0]
-            return self._generate_tree_function(tree)
+            return self._generate_tree_function(tree, opt)
 
         # Multiple trees: combine into one function.  Fold constant
         # (single-leaf) trees at generation time into the initial accumulator
@@ -195,9 +222,8 @@ class CPPGenerator(Generator):
             ]
         )
 
-    def _generate_tree_function(self, tree: TreeData) -> str:
+    def _generate_tree_function(self, tree: TreeData, opt: str) -> str:
         ft = self.float_type
-        opt = self.opt_level
 
         if self.method == "branch_free":
             expr = tree.get_branch_free_expression(0, float_type=ft)
@@ -236,9 +262,8 @@ class CPPGenerator(Generator):
                 ]
             )
 
-    def _generate_predict_function(self, groups: list[list[TreeData]]) -> str:
+    def _generate_predict_function(self, groups: list[list[TreeData]], opt: str) -> str:
         suffix = self.suffix
-        opt = self.opt_level
 
         if len(groups) == len([t for g in groups for t in g]):
             tree_calls = []

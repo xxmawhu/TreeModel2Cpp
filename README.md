@@ -687,9 +687,13 @@ TWINE_USERNAME=__token__ TWINE_PASSWORD=<pypi-token> python3 scripts/release.py 
 | XGBoost | 2.x / 3.0.x | ✅ |
 | CatBoost | 1.2.x | ✅ |
 
-## 已知能力限制（0.3.1）
+## 已知能力限制（0.3.2）
 
-> 0.3.0 的 10 类 QA 预测错误已在 0.3.1 修复或改为 fail-closed 显式拒绝；0.3.0 历史缺陷清单与 QA 复验记录见 `docs/INDEPENDENT_TEST_REPORT.md`。
+> 0.3.0 的 10 类 QA 预测错误已在 0.3.1 修复或改为 fail-closed 显式拒绝；0.3.1 H13 在无单叶常数树模型上的性能回退已在 0.3.2 修复。历史缺陷清单与 QA 复验记录见 `docs/INDEPENDENT_TEST_REPORT.md`。
+
+### 已修复（0.3.2）
+
+- **H13 条件化优化级别**：`branch_free` / `if_else` 仅在存在被折叠进多树分组的单叶常数树时使用 `optimize("O3")`；无单叶常数树的模型保持 `optimize("Os")` 基线，消除 O3 代码膨胀与性能回退；常数折叠逻辑保留。
 
 ### 已修复（0.3.1）
 
@@ -698,7 +702,7 @@ TWINE_USERNAME=__token__ TWINE_PASSWORD=<pypi-token> python3 scripts/release.py 
 - **CatBoost `scale_and_bias`**：按 `scale * sum(trees) + bias` 应用缩放与偏置。
 - **单叶常数森林 `soa`**：零深度森林生成常量返回函数，不再因缺少 `fi_d0`/`th_d0` 编译失败。
 - **空批量向量重载**：`predict_batch(features, 0, ...)` 直接清空结果返回，`-O0` / `-O2` 均安全。
-- **H13 单线程代码生成优化**：`branch_free` / `if_else` 分组函数使用 `optimize("O3")`，生成期将单叶常数树折叠到累加器初值，全常数分组直接返回常量。
+- **H13 单线程代码生成优化**：生成期将单叶常数树折叠到累加器初值，全常数分组直接返回常量；优化级别由 0.3.2 起按是否存在被折叠常数树条件化选择（见上）。
 
 ### 明确的 fail-closed 不支持能力
 

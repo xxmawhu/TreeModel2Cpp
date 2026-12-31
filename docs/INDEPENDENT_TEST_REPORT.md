@@ -243,3 +243,10 @@ cd /ai/system-common-library/treemodel2cpp
 - 本地回归：`pytest tests -q` 143 passed, 4 skipped；`ruff check`、`ruff format --check`、`mypy`、`scripts/check_release_consistency.py` 均通过；新增 `tests/test_qa_030_regressions.py` 覆盖多 `.so` 双向加载与 `nm -D` 无 `u` 符号、三框架 NaN 与 auto 回退、scale/bias、显式拒绝、单叶 `soa`、`-O0`/`-O2` 空批量、H13 数值回归。
 - QA 128 例套件 3 次重复（通过 `check_treemodel2cpp_api.suite.run_once` 在项目 `.var/qa_full3` 独立执行）：3 次结果一致，每次 128 例中 110 PASS、11 REJECT_PASS、7 ERROR。7 ERROR 均为显式可读 `ValueError` fail-closed（`edge_lgb_categorical`、`edge_cat_categorical`、`edge_cat_lossguide`、`edge_cat_depthwise`、`edge_lgb_multiclass`、`edge_cat_multiclass`、`edge_lgb_linear_tree`），符合 issue「不支持能力显式可读异常」预期；QA `suite_edge.py` 将转换阶段异常计入 ERROR 而非 PASS/REJECT_PASS。
 - 其余 8 条原失败/报错用例已 PASS：`edge_lgb_missing_nan`、`edge_xgb_missing_nan`、`edge_cat_missing_nan`、`edge_cat_scale_bias`、`edge_lgb_const_soa`、`edge_hdr_empty_batch_O0`、`multi_load_a_then_b_second`、`multi_load_b_then_a_second`。
+
+## 2026-12-31 0.3.2 H13 条件化优化级别修复记录
+
+- 版本：`treemodel2cpp 0.3.2`（`pyproject.toml` 与 `__version__` 已同步）。
+- 问题：QA issue `20261231-085933-a5c43d4c`（signature `treemodel2cpp-0.3.1-h13-regression-xgboost35-20261231`）：0.3.1 将 `branch_free`/`if_else` 遍历函数无条件改为 `optimize("O3")`，在 xgboost 3.5.0 500 树 depth-6（无单叶常数树）模型上单样本 p50 回退约 17%、objdump 指令数 +54.5%。
+- 修复：`treemodel2cpp/generators/cpp_generator.py` 新增 `_select_opt_level`，确定性判据为「至少一个多树分组包含单叶常数树（常数折叠实际生效）」才输出 `optimize("O3")`，否则保持 `optimize("Os")`；常数折叠逻辑保持不变。`tests/test_qa_030_regressions.py` 新增无单叶常数树保持 `Os` 的回归用例。
+- 验证：目标 `.venv`（Python 3.12.9、xgboost 3.5.0）下独立复现并与 0.3.0 基线头文件对比，数值 `max_abs_diff=0.0`、`max_abs_err=5.72e-05`、`n_gt_1e4=0`，O3 计数恢复为与 0.3.0 基线一致的 2（LUT），遍历分组恢复 `Os`，单样本与批量延迟回到基线水平。

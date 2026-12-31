@@ -570,3 +570,35 @@ int main() {{
     expected = [4.5, 5.5]
     assert np.allclose(got, expected, atol=1e-6)
     assert samples.shape == (2, 1)
+
+
+def test_h13_no_constant_tree_keeps_os(tmp_path: Path) -> None:
+    """A forest without folded single-leaf trees must keep the 0.3.0 Os baseline."""
+    trees = [
+        TreeData(
+            tree_id=i,
+            num_leaves=2,
+            split_feature=[0],
+            threshold=[0.5 + i],
+            left_child=[-1],
+            right_child=[-2],
+            leaf_value=[float(i), float(i) + 1.0],
+            use_strict_lt=False,
+        )
+        for i in range(4)
+    ]
+    header = tmp_path / "h13_no_const.hpp"
+    CPPGenerator(namespace="h13", method="branch_free", group_size=10).generate(
+        trees, header
+    )
+    text = header.read_text()
+    assert 'optimize("Os")' in text
+    assert 'optimize("O3")' not in text
+
+    if_else_header = tmp_path / "h13_no_const_if_else.hpp"
+    CPPGenerator(namespace="h13", method="if_else", group_size=10).generate(
+        trees, if_else_header
+    )
+    if_else_text = if_else_header.read_text()
+    assert 'optimize("Os")' in if_else_text
+    assert 'optimize("O3")' not in if_else_text
