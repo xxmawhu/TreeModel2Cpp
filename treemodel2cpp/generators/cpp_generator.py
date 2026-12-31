@@ -40,7 +40,8 @@ class CPPGenerator(Generator):
         self.base_score = base_score
         self.accum_double = accum_double
         self.suffix = "f" if float_type == "float" else ""
-        self.opt_level = "O3" if method == "if_else" else "Os"
+        # H13: traversal group functions benefit from O3; bool_opr keeps Os.
+        self.opt_level = "O3" if method in ("if_else", "branch_free") else "Os"
 
         if group_size is not None and group_size < 0:
             raise ValueError(f"group_size must be >= 0, got {group_size}")
@@ -147,27 +148,40 @@ class CPPGenerator(Generator):
             tree = group[0]
             return self._generate_tree_function(tree)
 
-        # Multiple trees: combine into one function
+        # Multiple trees: combine into one function.  Fold constant
+        # (single-leaf) trees at generation time into the initial accumulator
+        # so the common H13 case emits no redundant additions.
+        constant_trees = [t for t in group if t.num_leaves == 1]
+        non_constant = [t for t in group if t.num_leaves != 1]
+        constant_sum = sum(t.leaf_value[0] for t in constant_trees)
+
+        ret_type = "double" if self.accum_double else "T"
+        if not non_constant:
+            lit = _fmt_float(constant_sum, suffix)
+            cast = "double" if self.accum_double else "T"
+            return "\n".join(
+                [
+                    "template <typename T>",
+                    f'__attribute__((optimize("{opt}")))',
+                    f"inline {ret_type} predict_by_group_{group_idx}(const T* fv) {{",
+                    "    (void)fv;",
+                    f"    return static_cast<{cast}>({lit});",
+                    "}",
+                ]
+            )
+
         tree_exprs = []
-        for tree in group:
-            if self.method == "branch_free":
-                expr = tree.get_branch_free_expression(0, float_type=ft)
-            elif self.method == "if_else":
-                # For if_else in grouped mode, use branch_free style for simplicity
-                expr = tree.get_branch_free_expression(0, float_type=ft)
-            else:  # bool_opr
-                # For bool_opr, also use branch_free in grouped mode
-                expr = tree.get_branch_free_expression(0, float_type=ft)
+        for tree in non_constant:
+            # branch_free/if_else/bool_opr grouped mode all use ternary style
+            expr = tree.get_branch_free_expression(0, float_type=ft)
             tree_exprs.append(f"    pv += {expr};")
 
         tree_exprs_str = "\n".join(tree_exprs)
-
-        ret_type = "double" if self.accum_double else "T"
-        acc_init = (
-            f"static_cast<double>(0.0{suffix})"
-            if self.accum_double
-            else f"static_cast<T>(0.0{suffix})"
-        )
+        const_lit = _fmt_float(constant_sum, suffix)
+        if self.accum_double:
+            acc_init = f"static_cast<double>({const_lit})"
+        else:
+            acc_init = f"static_cast<T>({const_lit})"
         return "\n".join(
             [
                 "template <typename T>",

@@ -199,7 +199,9 @@ class TestGenHeader:
             output_path = Path(f.name)
 
         try:
-            gen_header(model, save_path=output_path, namespace="test")
+            gen_header(
+                model, save_path=output_path, namespace="test", method="oblivious_simd"
+            )
 
             content = output_path.read_text()
             assert "namespace test {" in content
@@ -240,7 +242,12 @@ class TestGenHeader:
             output_path = Path(f.name)
 
         try:
-            gen_header(model, save_path=output_path, float_type="double")
+            gen_header(
+                model,
+                save_path=output_path,
+                float_type="double",
+                method="oblivious_hybrid",
+            )
 
             content = output_path.read_text()
             assert "inline double predict(" in content

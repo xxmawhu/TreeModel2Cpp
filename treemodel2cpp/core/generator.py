@@ -136,6 +136,10 @@ class Generator(ABC):
                 lines.append(f"    std::vector<{t}>& results,")
             lines.append(f"    int n_threads{nthreads_default}")
             lines.append(") {")
+            lines.append("    if (n_samples == 0) {")
+            lines.append("        results.clear();")
+            lines.append("        return;")
+            lines.append("    }")
             lines.append("    results.resize(n_samples);")
             lines.append(
                 f"    {fn}(features.data(), n_samples, features.size() / n_samples,"

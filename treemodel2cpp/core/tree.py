@@ -155,6 +155,10 @@ class TreeData:
     right_child: list[int] = field(default_factory=list)
     leaf_value: list[float] = field(default_factory=list)
     use_strict_lt: bool = False  # XGBoost/CatBoost use <, LightGBM uses <=
+    # Per-internal-node NaN routing: True = NaN goes to left child,
+    # False = NaN goes to right child, None = no explicit missing metadata.
+    # Default empty list means all nodes use the natural comparison fallback.
+    missing_left: list[bool | None] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self._validate()
@@ -177,6 +181,37 @@ class TreeData:
             raise ValueError(
                 f"Tree {self.tree_id}: leaf_value has {len(self.leaf_value)}, expected {self.num_leaves}"
             )
+        if self.missing_left and len(self.missing_left) != n_internal:
+            raise ValueError(
+                f"Tree {self.tree_id}: missing_left has {len(self.missing_left)}, expected {n_internal}"
+            )
+
+    @property
+    def has_missing_routing(self) -> bool:
+        return any(v is not None for v in self.missing_left)
+
+    @property
+    def oblivious_missing_safe(self) -> bool:
+        """True when every routed node can use the oblivious NaN-false bit.
+
+        Oblivious indices compute right=1 with a comparison that is false for
+        NaN, so NaN naturally goes left (bit 0).  That matches only nodes whose
+        missing direction is explicitly left (True).  Any right-routed or
+        unspecified node needs the traversal expression path instead.
+        """
+        if not self.has_missing_routing:
+            return True
+        return all(v is True for v in self.missing_left)
+
+    def _left_condition(self, node_id: int, fv: str, th: str) -> str:
+        cmp = f"{fv} {_cmp_op(self.use_strict_lt)} {th}"
+        missing_left = (
+            self.missing_left[node_id] if node_id < len(self.missing_left) else None
+        )
+        if missing_left is True:
+            # NaN fails all ordered comparisons; route it to the left child.
+            return f"(({fv} != {fv}) || ({cmp}))"
+        return f"({cmp})"
 
     def get_branch_free_expression(
         self, node_id: int = 0, array_name: str = "fv", float_type: str = "float"
@@ -197,8 +232,9 @@ class TreeData:
         right = self.get_branch_free_expression(
             self.right_child[node_id], array_name, float_type
         )
+        cond = self._left_condition(node_id, fv, th)
 
-        return f"({fv} {_cmp_op(self.use_strict_lt)} {th}) ? ({left}) : ({right})"
+        return f"{cond} ? ({left}) : ({right})"
 
     def get_if_else_expression(
         self,
@@ -224,8 +260,9 @@ class TreeData:
         right = self.get_if_else_expression(
             self.right_child[node_id], array_name, float_type, indent + 1
         )
+        cond = self._left_condition(node_id, fv, th)
 
-        return f"{sp}if ({fv} {_cmp_op(self.use_strict_lt)} {th}) {{\n{left}\n{sp}}} else {{\n{right}\n{sp}}}"
+        return f"{sp}if {cond} {{\n{left}\n{sp}}} else {{\n{right}\n{sp}}}"
 
     def _collect_leaf_paths(
         self,
@@ -300,9 +337,8 @@ class TreeData:
             feat = int(self.split_feature[i])
             th = _fmt_threshold(self.threshold[i], self.use_strict_lt, float_type)
             fv = f"{array_name}[{feat}]"
-            bool_decls.append(
-                f"    bool n{i} = {fv} {_cmp_op(self.use_strict_lt)} {th};"
-            )
+            cond = self._left_condition(i, fv, th)
+            bool_decls.append(f"    bool n{i} = {cond};")
 
         # 构建表达式
         terms: list[str] = []
@@ -531,3 +567,33 @@ class TreeData:
                 f"Consider using method='if_else' or method='branch_free' instead."
             )
         return result
+
+
+MISSING_TRAVERSAL_METHODS = ("branch_free", "if_else")
+MISSING_OBLIVIOUS_METHODS = (
+    "oblivious_scalar",
+    "oblivious_simd",
+    "oblivious_hybrid",
+    "oblivious_hybrid_blend",
+    "oblivious_simd_blend_regroup",
+    "oblivious_hybrid_blend_regroup",
+)
+
+
+def missing_routing_method_ok(trees: list[TreeData], method: str) -> bool:
+    """Return True if ``method`` can honour parsed NaN missing routing."""
+    if not any(t.has_missing_routing for t in trees):
+        return True
+    if method in MISSING_TRAVERSAL_METHODS:
+        return True
+    if method in MISSING_OBLIVIOUS_METHODS:
+        return all(t.oblivious_missing_safe for t in trees)
+    return False
+
+
+def missing_routing_rejection_message(trees: list[TreeData], method: str) -> str:
+    return (
+        f"method='{method}' cannot represent NaN missing-value routing for this "
+        "model; use method='branch_free' or method='if_else' (or method='auto', "
+        "which falls back to branch_free when missing routing is present)."
+    )

@@ -246,6 +246,10 @@ class SoaGenerator(Generator):
         lines.append(f"    std::vector<{ft}>& results,")
         lines.append("    int n_threads = 0")
         lines.append(") {")
+        lines.append("    if (n_samples == 0) {")
+        lines.append("        results.clear();")
+        lines.append("        return;")
+        lines.append("    }")
         lines.append("    results.resize(n_samples);")
         lines.append(
             "    predict_batch(features.data(), n_samples, features.size() / n_samples,"

@@ -56,6 +56,7 @@ from .core.auto_plan import (
 )
 from .core.model_utils import ModelType
 from .core.parser import ModelParser
+from .core.tree import missing_routing_method_ok, missing_routing_rejection_message
 
 
 def get_model_stats(model: Any) -> tuple[int, int]:
@@ -131,7 +132,7 @@ def _resolve_auto_plan(
         supports_avx512=supports_avx512,
     )
     if not measure:
-        return plan
+        return _apply_missing_routing_fallback(plan, trees)
     use_strict_lt = parser.model_type == ModelType.XGBOOST
     base_score = float(getattr(parser, "base_score", 0.0) or 0.0)
     digest = hashlib.blake2b(digest_size=16)
@@ -170,7 +171,21 @@ def _resolve_auto_plan(
                 f"from {sorted(timings.items(), key=lambda kv: kv[1])}"
             ),
         )
-    return plan
+    return _apply_missing_routing_fallback(plan, trees)
+
+
+def _apply_missing_routing_fallback(plan: AutoPlan, trees: list[Any]) -> AutoPlan:
+    """Force branch_free when the chosen method cannot honour NaN routing."""
+    if missing_routing_method_ok(trees, plan.method):
+        return plan
+    return replace(
+        plan,
+        method="branch_free",
+        reason=(
+            f"{plan.reason}; model has NaN missing-value routing, "
+            f"{missing_routing_rejection_message(trees, plan.method)}"
+        ),
+    )
 
 
 def analyze_auto_selection(

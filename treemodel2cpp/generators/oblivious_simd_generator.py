@@ -224,8 +224,58 @@ class ObliviousSimdGenerator(ObliviousGenerator):
         flag_label = "-mavx512f" if is_avx512 else "-mavx2"
         vec_leaf = ft == "float" and not self.accum_double
 
-        lines: list[str] = []
+        gfi, gth, glv = self._rearrange_for_simd(data)
+        total_gfi = n_groups * lanes * depth
+        total_gth = n_groups * lanes * depth
+        total_glv = n_groups * lanes * n_leaves
 
+        # Namespace-scope internal-linkage tables avoid function-local static
+        # STB_GNU_UNIQUE symbols that the dynamic linker merges across DSOs.
+        prelude: list[str] = []
+        if n_groups > 0:
+            gfi_str = ", ".join(str(v) for v in gfi)
+            gth_str = ", ".join(
+                _fmt_threshold(v, self.use_strict_lt, self.float_type) for v in gth
+            )
+            glv_str = ", ".join(self._ff(v) for v in glv)
+            prelude.extend(
+                [
+                    f"static constexpr int NG = {n_groups};",
+                    f"static const int32_t gfi[{total_gfi}] = {{{gfi_str}}};",
+                    f"static const {ft} gth[{total_gth}] = {{{gth_str}}};",
+                    f"static const {ft} glv[{total_glv}] = {{{glv_str}}};",
+                    "",
+                ]
+            )
+
+        remainder_prelude: list[str] = []
+        if remainder > 0:
+            start_tree = n_groups * lanes
+            rfi: list[int] = []
+            rth: list[float] = []
+            rlv: list[float] = []
+            for t in range(start_tree, n_trees):
+                for d in range(depth):
+                    rfi.append(data.feature_ids[t * depth + d])
+                    rth.append(data.thresholds[t * depth + d])
+                for li in range(n_leaves):
+                    rlv.append(data.leaf_values[t * n_leaves + li])
+            rfi_str = ", ".join(str(v) for v in rfi)
+            rth_str = ", ".join(
+                _fmt_threshold(v, self.use_strict_lt, self.float_type) for v in rth
+            )
+            rlv_str = ", ".join(self._ff(v) for v in rlv)
+            remainder_prelude.extend(
+                [
+                    f"static constexpr int REM = {remainder};",
+                    f"static const int32_t rfi[{remainder * depth}] = {{{rfi_str}}};",
+                    f"static const {ft} rth[{remainder * depth}] = {{{rth_str}}};",
+                    f"static const {ft} rlv[{remainder * n_leaves}] = {{{rlv_str}}};",
+                    "",
+                ]
+            )
+
+        lines: list[str] = [*prelude, *remainder_prelude]
         lines.extend(
             [
                 "/**",
@@ -240,28 +290,7 @@ class ObliviousSimdGenerator(ObliviousGenerator):
             ]
         )
 
-        gfi, gth, glv = self._rearrange_for_simd(data)
-        total_gfi = n_groups * lanes * depth
-        total_gth = n_groups * lanes * depth
-        total_glv = n_groups * lanes * n_leaves
-
         if n_groups > 0:
-            gfi_str = ", ".join(str(v) for v in gfi)
-            gth_str = ", ".join(
-                _fmt_threshold(v, self.use_strict_lt, self.float_type) for v in gth
-            )
-            glv_str = ", ".join(self._ff(v) for v in glv)
-
-            lines.extend(
-                [
-                    f"    static constexpr int NG = {n_groups};",
-                    "",
-                    f"    static const int32_t gfi[{total_gfi}] = {{{gfi_str}}};",
-                    f"    static const {ft} gth[{total_gth}] = {{{gth_str}}};",
-                    f"    static const {ft} glv[{total_glv}] = {{{glv_str}}};",
-                    "",
-                ]
-            )
             if vec_leaf:
                 if is_avx512:
                     lines.append("    __m512 accv = _mm512_setzero_ps();")
@@ -470,32 +499,8 @@ class ObliviousSimdGenerator(ObliviousGenerator):
 
         # --- Remainder trees (scalar fallback) ---
         if remainder > 0:
-            start_tree = n_groups * lanes
-            rfi: list[int] = []
-            rth: list[float] = []
-            rlv: list[float] = []
-            for t in range(start_tree, n_trees):
-                for d in range(depth):
-                    rfi.append(data.feature_ids[t * depth + d])
-                    rth.append(data.thresholds[t * depth + d])
-                for li in range(n_leaves):
-                    rlv.append(data.leaf_values[t * n_leaves + li])
-
-            rfi_str = ", ".join(str(v) for v in rfi)
-            rth_str = ", ".join(
-                _fmt_threshold(v, self.use_strict_lt, self.float_type) for v in rth
-            )
-            rlv_str = ", ".join(self._ff(v) for v in rlv)
-
             lines.extend(
                 [
-                    f"    static constexpr int REM = {remainder};",
-                    "",
-                    f"    // Remainder ({remainder} trees, scalar fallback)",
-                    f"    static const int32_t rfi[{remainder * depth}] = {{{rfi_str}}};",
-                    f"    static const {ft} rth[{remainder * depth}] = {{{rth_str}}};",
-                    f"    static const {ft} rlv[{remainder * n_leaves}] = {{{rlv_str}}};",
-                    "",
                     "    for (int t = 0; t < REM; t++) {",
                     "        int idx = 0;",
                     "        for (int d = 0; d < DEPTH; d++)",

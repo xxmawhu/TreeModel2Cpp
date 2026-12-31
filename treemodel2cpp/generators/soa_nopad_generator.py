@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING
 
 from treemodel2cpp.core.ds_tree import DSTreeData, tree_to_ds
 from treemodel2cpp.core.generator import BatchPredictConfig, Generator
-from treemodel2cpp.core.tree import TreeData, _fmt_threshold
+from treemodel2cpp.core.tree import TreeData, _fmt_float, _fmt_threshold
 
 if TYPE_CHECKING:
     pass
@@ -71,6 +71,11 @@ class SoaNoPadGenerator(Generator):
         if max_depth > 12:
             raise ValueError(f"max_depth={max_depth} exceeds limit (12).")
 
+        if max_depth == 0:
+            lines = self._generate_constant_header(ds_trees, n_trees)
+            self._write_file("\n".join(lines), output_path)
+            return
+
         max_feat_id = max((fi for ds in ds_trees for fi in ds.feat_ids), default=0)
         if max_feat_id <= 255:
             fi_type = "uint8_t"
@@ -81,6 +86,64 @@ class SoaNoPadGenerator(Generator):
 
         lines = self._generate_header(ds_trees, n_trees, max_depth, n_leaves, fi_type)
         self._write_file("\n".join(lines), output_path)
+
+    def _generate_constant_header(
+        self, ds_trees: list[DSTreeData], n_trees: int
+    ) -> list[str]:
+        """Emit a constant predictor for zero-depth (single-leaf) forests."""
+        ft = self.float_type
+        rt = self.predict_type
+        total = float(self.base_score)
+        for ds in ds_trees:
+            total += float(ds.leaf_values[0]) if ds.leaf_values else 0.0
+        suffix = "" if (self.accum_double or ft == "double") else "f"
+        total_lit = _fmt_float(total, suffix)
+        lines = [
+            "#pragma once",
+            "#include <array>",
+            "#include <cstdint>",
+            "#include <vector>",
+            "",
+            f"namespace {self.namespace} {{",
+            "",
+            f"constexpr int N_TREES = {n_trees};",
+            "constexpr int MAX_DEPTH = 0;",
+            "constexpr int N_LEAVES = 1;",
+            "",
+            "/**",
+            " * Single sample prediction (constant single-leaf trees).",
+            " * Thread-safe.",
+            " */",
+            f"inline {rt} predict(const {ft}* fv, size_t n_features) {{",
+            "    (void)fv;",
+            "    (void)n_features;",
+            f"    return static_cast<{rt}>({total_lit});",
+            "}",
+            "",
+            f"inline {rt} predict(const std::vector<{ft}>& fv) {{",
+            "    return predict(fv.data(), fv.size());",
+            "}",
+            "",
+            "template <size_t N>",
+            f"inline {rt} predict(const std::array<{ft}, N>& fv) {{",
+            "    return predict(fv.data(), N);",
+            "}",
+            "",
+        ]
+        config = BatchPredictConfig(
+            func_name="predict_batch",
+            predict_call="predict",
+            type_expr=ft,
+            use_template=False,
+            include_vector_overload=True,
+            is_static=False,
+            has_default_nthreads=True,
+            void_nthreads=False,
+        )
+        lines.append(self._generate_batch_predict(config))
+        lines.append("")
+        lines.append(f"}}  // namespace {self.namespace}")
+        return lines
 
     def _generate_header(
         self,

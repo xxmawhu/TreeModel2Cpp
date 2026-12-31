@@ -52,12 +52,34 @@ class ModelParser:
 
     def _parse_lightgbm_string(self, model_str: str) -> list[TreeData]:
         trees: list[TreeData] = []
-        current_tree_data: dict[str, list | int] = {}
+        current_tree_data: dict[str, list | int | bool] = {}
 
         for line in model_str.splitlines():
             line = line.rstrip("\n")
 
-            if line.startswith("Tree="):
+            if line.startswith("num_class="):
+                num_class = int(line.split("=")[1])
+                if num_class > 1:
+                    raise ValueError(
+                        f"LightGBM multiclass model (num_class={num_class}) is not "
+                        "supported: treemodel2cpp generates a scalar predictor that "
+                        "supports regression and binary models only."
+                    )
+
+            elif line.startswith("objective=multiclass"):
+                raise ValueError(
+                    "LightGBM multiclass objective is not supported: "
+                    "treemodel2cpp generates a scalar predictor for regression/binary."
+                )
+
+            elif line.startswith("is_linear=") and int(line.split("=")[1]) != 0:
+                raise ValueError(
+                    "LightGBM linear_tree models are not supported: linear leaf "
+                    "coefficients (leaf_coeff/leaf_const) are not represented by the "
+                    "generated tree predictor."
+                )
+
+            elif line.startswith("Tree="):
                 if current_tree_data:
                     trees.append(self._create_tree(current_tree_data))
                 current_tree_data = {"tree_id": int(line.split("=")[1])}
@@ -74,6 +96,17 @@ class ModelParser:
                 current_tree_data["threshold"] = [
                     float(x) for x in line.split("=")[1].split()
                 ]
+
+            elif line.startswith("decision_type="):
+                current_tree_data["decision_type"] = [
+                    int(x) for x in line.split("=")[1].split()
+                ]
+
+            elif line.startswith("cat_boundaries="):
+                # Non-empty categorical split metadata in model string.
+                raw = line.split("=", 1)[1].strip()
+                if raw:
+                    current_tree_data["has_categorical"] = True
 
             elif line.startswith("left_child="):
                 current_tree_data["left_child"] = [
@@ -97,6 +130,26 @@ class ModelParser:
         return trees
 
     def _create_tree(self, data: dict) -> TreeData:
+        decision_types = data.get("decision_type", [])
+        if data.get("has_categorical"):
+            raise ValueError(
+                "LightGBM categorical split models are not supported: categorical "
+                "decision_type/cat_boundaries splits require category routing that "
+                "the generated numeric predictor does not implement."
+            )
+        missing_left: list[bool | None] = []
+        for dt in decision_types:
+            if dt & 1:
+                raise ValueError(
+                    "LightGBM categorical split models are not supported: "
+                    "decision_type has the categorical bit set."
+                )
+            missing_type = (dt >> 2) & 3
+            default_left = bool((dt >> 1) & 1)
+            if missing_type != 0:
+                missing_left.append(default_left)
+            else:
+                missing_left.append(None)
         return TreeData(
             tree_id=data.get("tree_id", 0),
             num_leaves=data["num_leaves"],
@@ -106,6 +159,7 @@ class ModelParser:
             right_child=data.get("right_child", []),
             leaf_value=data.get("leaf_value", []),
             use_strict_lt=self.model_type != ModelType.LIGHTGBM,
+            missing_left=missing_left,
         )
 
     @staticmethod
@@ -180,6 +234,15 @@ class ModelParser:
                 "base_score", "0"
             )
             objective = config["learner"].get("objective", {}).get("name", "")
+            model_param = config["learner"]["learner_model_param"]
+            num_class = int(model_param.get("num_class", 1))
+            num_target = int(model_param.get("num_target", 1))
+            if num_class > 1 or num_target > 1:
+                raise ValueError(
+                    "XGBoost multiclass/multi-target models are not supported: "
+                    f"num_class={num_class}, num_target={num_target}; the generated "
+                    "predictor returns a single scalar margin."
+                )
             parsed_base_score = self._parse_xgboost_base_score(base_score_raw)
             self.base_score = self._xgboost_base_score_to_margin(
                 parsed_base_score, objective
@@ -248,7 +311,7 @@ class ModelParser:
         # Build node map: orig_id -> {split, threshold, yes, no, leaf}
         node_map: dict[int, dict] = {}
         split_pattern = re.compile(
-            r"^(\d+):\[f(\d+)<(-?[\d.eE+-]+)\]\s+yes=(\d+),no=(\d+)"
+            r"^(\d+):\[f(\d+)<(-?[\d.eE+-]+)\]\s+yes=(\d+),no=(\d+)(?:,missing=(\d+))?"
         )
         leaf_pattern = re.compile(r"^(\d+):leaf=(-?[\d.eE+-]+)")
 
@@ -260,12 +323,17 @@ class ModelParser:
             m = split_pattern.match(line)
             if m:
                 node_id = int(m.group(1))
+                yes_id = int(m.group(4))
+                no_id = int(m.group(5))
+                missing_id = int(m.group(6)) if m.group(6) is not None else no_id
                 node_map[node_id] = {
                     "is_leaf": False,
                     "split": int(m.group(2)),
                     "threshold": _to_float32(float(m.group(3))),
-                    "yes": int(m.group(4)),
-                    "no": int(m.group(5)),
+                    "yes": yes_id,
+                    "no": no_id,
+                    "missing": missing_id,
+                    "missing_left": missing_id == yes_id,
                 }
                 continue
 
@@ -316,6 +384,7 @@ class ModelParser:
                         "threshold": node["threshold"],
                         "left_child": node["yes"],
                         "right_child": node["no"],
+                        "missing_left": node["missing_left"],
                     }
                 )
                 traverse(node["yes"])
@@ -339,6 +408,7 @@ class ModelParser:
         left_child = [-1] * num_internal
         right_child = [-1] * num_internal
         leaf_value = [0.0] * num_leaves
+        missing_left: list[bool | None] = [None] * num_internal
 
         internal_id_map: dict[int, int] = {}
         for idx, node in enumerate(internals):
@@ -349,10 +419,13 @@ class ModelParser:
             leaf_id_map[node["new_id"]] = -(idx + 1)
             leaf_value[idx] = float(node["leaf_value"])
 
+        has_left_routing = any(node.get("missing_left") for node in internals)
         for node in internals:
             idx = internal_id_map[node["new_id"]]
             split_feature[idx] = node["split_feature"]
             threshold[idx] = node["threshold"]
+            if has_left_routing:
+                missing_left[idx] = bool(node.get("missing_left"))
 
             left_orig = node["left_child"]
             right_orig = node["right_child"]
@@ -376,6 +449,7 @@ class ModelParser:
             right_child=right_child,
             leaf_value=leaf_value,
             use_strict_lt=True,  # XGBoost uses strict less-than
+            missing_left=missing_left,
         )
 
     def _parse_xgboost_tree(self, tree_data: dict, tree_id: int) -> TreeData:
@@ -424,6 +498,7 @@ class ModelParser:
                         "threshold": _to_float32(node["split_condition"]),
                         "left_child_orig": left_orig,
                         "right_child_orig": right_orig,
+                        "missing_left": node.get("missing") == left_orig,
                     }
                 )
 
@@ -450,6 +525,7 @@ class ModelParser:
         left_child = [-1] * num_internal
         right_child = [-1] * num_internal
         leaf_value = [0.0] * num_leaves
+        missing_left: list[bool | None] = [None] * num_internal
 
         internal_id_map = {}
         for i, node in enumerate(internals):
@@ -460,10 +536,13 @@ class ModelParser:
             leaf_id_map[node["new_id"]] = -(i + 1)
             leaf_value[i] = float(node["leaf_value"])
 
+        has_left_routing = any(node.get("missing_left") for node in internals)
         for node in internals:
             idx = internal_id_map[node["new_id"]]
             split_feature[idx] = node["split_feature"]
             threshold[idx] = node["threshold"]
+            if has_left_routing:
+                missing_left[idx] = bool(node.get("missing_left"))
 
             # Step 1: Convert orig child IDs to new IDs via node_id_map
             # Step 2: Convert new IDs to internal_idx or leaf_idx
@@ -492,6 +571,7 @@ class ModelParser:
             right_child=right_child,
             leaf_value=leaf_value,
             use_strict_lt=True,  # XGBoost uses strict less-than
+            missing_left=missing_left,
         )
 
     @logger.catch(reraise=True)
@@ -513,20 +593,58 @@ class ModelParser:
             with open(temp_path, encoding="utf-8") as f:
                 model_json = json.load(f)
 
+            features_info = model_json.get("features_info", {})
+            if features_info.get("categorical_features"):
+                raise ValueError(
+                    "CatBoost categorical features are not supported: "
+                    "one-hot/CTR categorical splits are not implemented by the "
+                    "generated numeric predictor."
+                )
+            float_features = features_info.get("float_features", [])
+            nan_treatments: dict[int, str] = {}
+            has_nans_map: dict[int, bool] = {}
+            for idx, feat in enumerate(float_features):
+                nan_treatments[idx] = str(feat.get("nan_value_treatment", "AsFalse"))
+                has_nans_map[idx] = bool(feat.get("has_nans", False))
+            oblivious_trees = model_json.get("oblivious_trees", [])
+            if not oblivious_trees:
+                if model_json.get("trees"):
+                    raise ValueError(
+                        "CatBoost non-oblivious grow_policy (Lossguide/Depthwise) is "
+                        "not supported: only symmetric oblivious_trees are supported."
+                    )
             trees = []
-            for i, tree_data in enumerate(model_json.get("oblivious_trees", [])):
-                trees.append(self._parse_catboost_tree(tree_data, i))
+            for i, tree_data in enumerate(oblivious_trees):
+                for split in tree_data.get("splits", []):
+                    split_type = split.get("split_type", "FloatFeature")
+                    if split_type != "FloatFeature":
+                        raise ValueError(
+                            f"CatBoost split_type={split_type!r} (categorical/CTR) "
+                            "is not supported; only numeric FloatFeature splits are "
+                            "implemented."
+                        )
+                trees.append(
+                    self._parse_catboost_tree(
+                        tree_data, i, nan_treatments, has_nans_map
+                    )
+                )
 
-            # Extract base_score from scale_and_bias
+            # Extract scale and bias from scale_and_bias
             # Format: [scale, [bias]] or [scale, bias]
+            scale = 1.0
             scale_and_bias = model_json.get("scale_and_bias", [1, [0]])
             if isinstance(scale_and_bias, list) and len(scale_and_bias) >= 2:
+                if scale_and_bias[0] is not None:
+                    scale = float(scale_and_bias[0])
                 bias = scale_and_bias[1]
                 if isinstance(bias, list):
                     self.base_score = float(bias[0]) if bias else 0.0
                 else:
                     self.base_score = float(bias)
-            logger.info(f"CatBoost base_score = {self.base_score}")
+            if scale != 1.0:
+                for tree in trees:
+                    tree.leaf_value = [v * scale for v in tree.leaf_value]
+            logger.info(f"CatBoost base_score = {self.base_score}, scale = {scale}")
 
             logger.info(f"Parsed {len(trees)} trees from CatBoost model")
             return trees
@@ -535,7 +653,13 @@ class ModelParser:
 
             Path(temp_path).unlink(missing_ok=True)
 
-    def _parse_catboost_tree(self, tree_data: dict, tree_id: int) -> TreeData:
+    def _parse_catboost_tree(
+        self,
+        tree_data: dict,
+        tree_id: int,
+        nan_treatments: dict[int, str] | None = None,
+        has_nans_map: dict[int, bool] | None = None,
+    ) -> TreeData:
         """Parse CatBoost oblivious tree into full binary tree representation.
 
         CatBoost stores oblivious trees compactly: one split per depth level,
@@ -546,6 +670,18 @@ class ModelParser:
         leaf_values = tree_data.get("leaf_values", [])
 
         depth = len(splits)
+        expected_leaves = 1 << depth
+        if len(leaf_values) != expected_leaves:
+            if len(leaf_values) % expected_leaves == 0:
+                raise ValueError(
+                    "CatBoost multiclass/multi-output models are not supported: "
+                    f"tree {tree_id} has {len(leaf_values)} leaf values for depth "
+                    f"{depth} (expected {expected_leaves} scalar leaves)."
+                )
+            raise ValueError(
+                f"CatBoost tree {tree_id} has {len(leaf_values)} leaf values for "
+                f"depth {depth} (expected {expected_leaves})."
+            )
         num_leaves = len(leaf_values)
 
         if depth == 0:
@@ -573,6 +709,9 @@ class ModelParser:
         # Extract per-level split info
         level_feat = []
         level_th = []
+        level_missing_left: list[bool | None] = []
+        nan_treatments = nan_treatments or {}
+        has_nans_map = has_nans_map or {}
         for split in splits:
             # CatBoost JSON uses 'float_feature_index' (not 'split_feature_index')
             feat_idx = split.get(
@@ -581,15 +720,30 @@ class ModelParser:
             )
             level_feat.append(feat_idx)
             level_th.append(_to_float32(split.get("border", 0.0)))
+            if has_nans_map.get(feat_idx, False):
+                treatment = nan_treatments.get(feat_idx, "AsFalse")
+                if treatment in ("AsFalse", "AsIs"):
+                    level_missing_left.append(True)
+                elif treatment == "AsTrue":
+                    level_missing_left.append(False)
+                else:
+                    raise ValueError(
+                        f"CatBoost nan_value_treatment={treatment!r} on float "
+                        f"feature {feat_idx} is not supported."
+                    )
+            else:
+                level_missing_left.append(None)
 
         # Fill internal nodes: node at heap index i has depth = floor(log2(i+1))
         # Nodes at depth d: indices [2^d - 1, 2^(d+1) - 2]
+        missing_left: list[bool | None] = [None] * n_internal
         for d in range(depth):
             start = (1 << d) - 1
             end = (1 << (d + 1)) - 1
             for idx in range(start, end):
                 split_feature[idx] = level_feat[d]
                 threshold[idx] = level_th[d]
+                missing_left[idx] = level_missing_left[d]
                 left_child[idx] = 2 * idx + 1
                 right_child[idx] = 2 * idx + 2
 
@@ -630,4 +784,5 @@ class ModelParser:
             right_child=right_child,
             leaf_value=reordered_leaves,
             use_strict_lt=False,  # CatBoost goes left when feature <= border
+            missing_left=missing_left,
         )

@@ -15,7 +15,12 @@ from .core.auto_plan import SUPPORTED_TARGET_ISAS, AutoPlan, resolve_target_isa
 from .core.generator import Generator
 from .core.model_utils import ModelType, detect_model_type, get_n_features
 from .core.parser import ModelParser
-from .core.tree import ObliviousTreeData, TreeData
+from .core.tree import (
+    ObliviousTreeData,
+    TreeData,
+    missing_routing_method_ok,
+    missing_routing_rejection_message,
+)
 from .generators.c_generator import CGenerator
 from .generators.cpp_generator import CPPGenerator
 from .generators.cross_sample_simd_generator import CrossSampleSimdGenerator
@@ -53,7 +58,7 @@ __all__ = [
     "FloatType",
 ]
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 SUPPORTED_METHODS = (
     "auto",
@@ -395,6 +400,17 @@ def gen_header(
         raise ValueError(
             "No trees found in model. The model may be empty or not properly trained."
         )
+
+    if not missing_routing_method_ok(trees, resolved_method):
+        if method == "auto":
+            logger.info(
+                "Model has NaN missing-value routing; auto falling back from {} "
+                "to branch_free",
+                resolved_method,
+            )
+            resolved_method = "branch_free"
+        else:
+            raise ValueError(missing_routing_rejection_message(trees, resolved_method))
 
     # Determine comparison operator from model type
     # XGBoost uses strict less-than (<); LightGBM and CatBoost use <=

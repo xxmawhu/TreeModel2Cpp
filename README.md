@@ -687,29 +687,33 @@ TWINE_USERNAME=__token__ TWINE_PASSWORD=<pypi-token> python3 scripts/release.py 
 | XGBoost | 2.x / 3.0.x | ✅ |
 | CatBoost | 1.2.x | ✅ |
 
-## 已知缺陷与临时使用限制（0.3.0）
+## 已知能力限制（0.3.1）
 
-> 依据 2026-12-26 独立测试与 2026-12-30 QA 复测（均针对 0.3.0）。当前为低优先级，暂未修改实现；修复前请遵守以下临时使用限制。复测细节见 `docs/INDEPENDENT_TEST_REPORT.md`。
+> 0.3.0 的 10 类 QA 预测错误已在 0.3.1 修复或改为 fail-closed 显式拒绝；0.3.0 历史缺陷清单与 QA 复验记录见 `docs/INDEPENDENT_TEST_REPORT.md`。
 
-### 静默错误（必须遵守临时限制）
+### 已修复（0.3.1）
 
-| 问题 | 触发条件 / 受影响场景 | 0.3.0 临时使用限制 |
-|------|------------------------|---------------------|
-| 多共享库同进程符号冲突 | 同一进程加载多个由本库生成的 `.so`，只要其中方法生成函数内静态叶表 `glv`（`oblivious_simd`、`oblivious_simd_blend_regroup`、`oblivious_hybrid`、`oblivious_hybrid_blend`、`oblivious_hybrid_blend_regroup`）；后加载库静默读取先加载库的叶表 | 每个进程只加载一个生成的 `.so`；多模型部署使用独立进程/worker 隔离，不要在单进程 `dlopen`/`ctypes` 多个生成的 `.so` |
-| 三框架缺失值（NaN）路由错误 | 模型训练使用含 NaN 特征（LightGBM `decision_type`/`default_left`、XGBoost 节点 `missing`、CatBoost `nan_value_treatment`），且预测输入在分裂特征含 NaN；解析器未保留缺失方向元数据，全部生成方法均受影响 | 推理输入必须保证 NaN-free（在入口显式检测并拒绝/标记 NaN，fail-closed）；训练含 NaN 或推理可能收到 NaN 时不得使用 0.3.0 生成的预测器 |
-| LightGBM / CatBoost 类别特征 | 模型使用类别特征（LightGBM 类别分裂被当数值阈值；CatBoost 类别模型输出退化为偏置值） | 仅转换和使用纯数值特征模型；含类别特征的模型在修复前不得上线 |
-| CatBoost `scale_and_bias` | `scale_and_bias` 的 `scale != 1`（只应用 bias，忽略 scale） | 不使用自定义 `scale` 的 CatBoost 模型；如业务需要缩放，先在模型外处理并重新验证 |
-| LightGBM 多分类 / CatBoost 多分类 | 多分类模型（LightGBM 输出标量等于各类 margin 之和；CatBoost 解析报 `split_feature has 7, expected 23`） | 仅使用回归与二分类模型；LightGBM 多分类在 0.3.0 会静默错误，禁止直接使用 |
-| LightGBM `linear_tree=True` | 线性叶模型（忽略 `leaf_coeff`/`leaf_const`） | 不使用 `linear_tree=True` 训练的 LightGBM 模型 |
+- **多共享库同进程符号冲突**：`oblivious_simd` / `oblivious_hybrid` 系列的叶表/分裂表移至命名空间内内部链接 `static const` 表，生成 `.so` 无 `STB_GNU_UNIQUE`（`u`）符号，同进程可加载多个生成的 `.so`。
+- **三框架 NaN 缺失路由**：解析 LightGBM `decision_type`（`default_left`）、XGBoost 节点 `missing`、CatBoost `nan_value_treatment`；`branch_free` / `if_else` 按缺失方向生成 NaN 分支，`oblivious_simd` / `oblivious_*` 仅在全部节点缺失走左时可用。其他方法对存在 NaN 路由的模型显式 `ValueError`；`method="auto"` 自动回退 `branch_free`。
+- **CatBoost `scale_and_bias`**：按 `scale * sum(trees) + bias` 应用缩放与偏置。
+- **单叶常数森林 `soa`**：零深度森林生成常量返回函数，不再因缺少 `fi_d0`/`th_d0` 编译失败。
+- **空批量向量重载**：`predict_batch(features, 0, ...)` 直接清空结果返回，`-O0` / `-O2` 均安全。
+- **H13 单线程代码生成优化**：`branch_free` / `if_else` 分组函数使用 `optimize("O3")`，生成期将单叶常数树折叠到累加器初值，全常数分组直接返回常量。
 
-### 显式报错 / 边界限制
+### 明确的 fail-closed 不支持能力
 
-- CatBoost 非 oblivious 生长策略（`Lossguide` / `Depthwise`）当前不支持，转换报 `No trees found in model.`（未说明仅支持对称树）。
-- 单叶常数树（零深度）使用 `soa` 方法生成 `.so` 编译失败；改用 `branch_free` / `if_else` / `oblivious_scalar` 可工作。
-- C++ 头文件 `predict_batch(std::vector, n_samples=0, ...)` 向量重载在 `-O0` 下整数除零（SIGFPE）；调用方须保证 `n_samples >= 1`（空批量返回前显式判断）。
-- XGBoost 多分类/多输出按预期显式 `ValueError` 拒绝（错误信息可读性待改进）。
+以下模型/能力当前不在生成器实现范围内，转换时显式抛出可读 `ValueError`，不再返回静默错误数值：
 
-### 修复与 QA 复验安排
+- LightGBM 类别特征模型（`decision_type` 类别位 / `cat_boundaries`）。
+- LightGBM 多分类模型（`num_class > 1` 或 `objective=multiclass`）。
+- LightGBM `linear_tree=True` 模型。
+- CatBoost 类别特征 / 非 `FloatFeature` 分裂（one-hot / CTR）。
+- CatBoost 多分类/多输出模型（叶值数量与深度不匹配）。
+- CatBoost 非 oblivious 生长策略（`Lossguide` / `Depthwise`）。
+- XGBoost 多分类/多目标模型（`num_class > 1` / `num_target > 1`）。
 
-- 当前为低优先级，不立即修改实现；后续优先处理静默错误项（多库符号冲突、NaN 路由），再处理类别特征/缩放/多分类/线性树及其余边界问题。
-- 任一修复发布新版本后，由 QA 按同一 128 例套件（3 次重复）复验：15 条失败/报错用例应转为 PASS 或 REJECT_PASS；多库双向加载误差 ≤ 1e-4；`nm -D` 确认生成 `.so` 无 `STB_GNU_UNIQUE`（`u`）符号；三框架 NaN 用例误差 ≤ 1e-4 且 `n_gt_tol=0`；全量 128 例回归通过。复验结果回写 QA 报告与本项目 Notion 页面后闭环。
+### 说明
+
+- 生成器当前输出标量预测，面向回归与二分类模型；多分类/多输出暂不支持。
+- 若使用显式 `soa` / `soa_dedup` 等方法转换含 NaN 路由的模型会得到上述可读 `ValueError`，请改用 `branch_free` / `if_else` 或 `method="auto"`。
+- 性能优化 H14（`soa` 64 位打包布局）与低优先 H1/H2/H3 暂未启用；详见 `docs/INDEPENDENT_TEST_REPORT.md`。

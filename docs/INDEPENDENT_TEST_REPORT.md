@@ -235,3 +235,11 @@ cd /ai/system-common-library/treemodel2cpp
   - `treemodel2cpp/generators/oblivious_simd_generator.py` 第 236 行外部链接 `inline predict` 内第 259~261 行生成 `static const gfi/gth/glv`；`oblivious_hybrid_generator.py` 在子命名空间 `_tm2c_lut_k*` 内同样生成函数内静态 `glv`；编译产物 `nm -D` 中 `mm_oblivious_simd_*.so`、`mm_oblivious_hybrid*.so` 均含 `u` 符号，`mm_branch_free_*.so`、`mm_oblivious_scalar_*.so` 不含 `u` 符号。
 - 受影响使用场景与临时使用限制已写入根目录 `README.md`「已知缺陷与临时使用限制（0.3.0）」：多 `.so` 单进程加载改为进程隔离；含 NaN 输入强制 fail-closed 校验；类别特征/自定义 scale/多分类/linear_tree 模型限制使用；`soa` 单叶常数树换方法；空批量显式判空；非 oblivious CatBoost 仅显式报错。
 - 后续处理：低优先级，本次不修改实现；后续优先修复静默错误（多库符号冲突、NaN 路由），再处理类别特征、scale_and_bias、多分类、linear_tree 与边界问题。任一修复发布新版本后，由 QA 按同一 128 例套件（3 次重复）复验：15 条失败/报错用例应转为 PASS 或 REJECT_PASS，多库双向加载误差 ≤ 1e-4 且 `nm -D` 无 `u` 符号，NaN 三框架误差 ≤ 1e-4 且 `n_gt_tol=0`，全量回归通过；复验结果回写 QA 报告与本项目页面后闭环。
+
+## 2026-12-31 0.3.1 修复与 QA 复验记录
+
+- 版本：`treemodel2cpp 0.3.1`（`pyproject.toml` 与 `__version__` 已同步）。
+- 修复范围：多共享库 `STB_GNU_UNIQUE` 符号冲突、三框架 NaN 缺失路由、LightGBM/CatBoost 类别特征与多分类及 linear_tree 显式拒绝、CatBoost `scale_and_bias`、CatBoost 非 oblivious 显式拒绝、单叶 `soa` 常量返回、空批量向量重载保护、H13 `branch_free`/`if_else` 分组 O3 与生成期常数折叠。H14（`soa` 64 位打包）因 `.rodata` 代价暂不启用；H1/H2/H3 低优先暂不启用。
+- 本地回归：`pytest tests -q` 143 passed, 4 skipped；`ruff check`、`ruff format --check`、`mypy`、`scripts/check_release_consistency.py` 均通过；新增 `tests/test_qa_030_regressions.py` 覆盖多 `.so` 双向加载与 `nm -D` 无 `u` 符号、三框架 NaN 与 auto 回退、scale/bias、显式拒绝、单叶 `soa`、`-O0`/`-O2` 空批量、H13 数值回归。
+- QA 128 例套件 3 次重复（通过 `check_treemodel2cpp_api.suite.run_once` 在项目 `.var/qa_full3` 独立执行）：3 次结果一致，每次 128 例中 110 PASS、11 REJECT_PASS、7 ERROR。7 ERROR 均为显式可读 `ValueError` fail-closed（`edge_lgb_categorical`、`edge_cat_categorical`、`edge_cat_lossguide`、`edge_cat_depthwise`、`edge_lgb_multiclass`、`edge_cat_multiclass`、`edge_lgb_linear_tree`），符合 issue「不支持能力显式可读异常」预期；QA `suite_edge.py` 将转换阶段异常计入 ERROR 而非 PASS/REJECT_PASS。
+- 其余 8 条原失败/报错用例已 PASS：`edge_lgb_missing_nan`、`edge_xgb_missing_nan`、`edge_cat_missing_nan`、`edge_cat_scale_bias`、`edge_lgb_const_soa`、`edge_hdr_empty_batch_O0`、`multi_load_a_then_b_second`、`multi_load_b_then_a_second`。
